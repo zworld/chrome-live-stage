@@ -246,8 +246,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       action,
       detail: detail.slice(0, 220),
       ok,
-      durationMs,
       timestamp: Date.now()
+    }
+    if (typeof durationMs === 'number') {
+      entry.durationMs = durationMs
     }
     actions = [entry, ...actions].slice(0, MAX_LOG_ITEMS)
     orca.panels.post('stage.action', entry)

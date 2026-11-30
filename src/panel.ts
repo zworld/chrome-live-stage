@@ -34,6 +34,7 @@ const stageWrap = $<HTMLDivElement>('stageWrap')
 const floatingBanner = $<HTMLDivElement>('floatingBanner')
 const viewportBox = $<HTMLDivElement>('viewportBox')
 const viewportImg = $<HTMLImageElement>('viewportImg')
+const stageCaption = $<HTMLDivElement>('stageCaption')
 const inspectBox = $<HTMLDivElement>('inspectBox')
 const aiCursor = $<HTMLDivElement>('aiCursor')
 const aiCursorLabel = $<HTMLDivElement>('aiCursorLabel')
@@ -103,21 +104,21 @@ function renderState(s: StageState): void {
 
   if (s.aiPaused) {
     btnTakeover.className = 'btn takeover-on'
-    btnTakeover.textContent = '✋ 人工接管中'
+    btnTakeover.textContent = '✋ 接管中'
     stageWrap.classList.add('paused')
     stageWrap.classList.remove('ai-busy')
     floatingBanner.className = 'floating-banner paused'
-    floatingBanner.textContent = '✋ 人工接管中 — AI 已暂停，你可以直接在小屏操作'
+    floatingBanner.textContent = '✋ 人工接管中 — AI 已暂停'
   } else if (s.aiBusy) {
     btnTakeover.className = 'btn takeover-off'
-    btnTakeover.textContent = '🤖 AI 操作中'
+    btnTakeover.textContent = '🤖 操作中'
     stageWrap.classList.remove('paused')
     stageWrap.classList.add('ai-busy')
     floatingBanner.className = 'floating-banner ai'
     floatingBanner.textContent = `🤖 ${s.aiStatusText}`
   } else {
     btnTakeover.className = 'btn takeover-off'
-    btnTakeover.textContent = '🤖 AI 可控'
+    btnTakeover.textContent = '🤖 AI可控'
     stageWrap.classList.remove('paused', 'ai-busy')
     floatingBanner.className = 'floating-banner'
     floatingBanner.textContent = ''
@@ -126,9 +127,12 @@ function renderState(s: StageState): void {
   if (s.connected) {
     emptyState.classList.add('hidden')
     viewportBox.classList.add('visible')
+    stageCaption.classList.add('visible')
+    stageCaption.textContent = `${s.viewportWidth}×${s.viewportHeight} · 直接点击/滚轮/打字操控真实 Chrome`
   } else {
     emptyState.classList.remove('hidden')
     viewportBox.classList.remove('visible')
+    stageCaption.classList.remove('visible')
     if (s.lastError) {
       errorBanner.textContent = s.lastError
       errorBanner.classList.add('show')

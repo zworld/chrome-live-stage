@@ -22,25 +22,33 @@
       flex-direction: column;
       height: 100vh;
       width: 100vw;
-      gap: 0;
     }
 
-    /* Header & Toolbars */
-    .topbar {
+    /* Compact responsive header bars (never clip even at 240px sidebar width) */
+    .header-stack {
       display: flex;
-      align-items: center;
-      gap: 6px;
+      flex-direction: column;
+      gap: 5px;
       padding: 6px 8px;
       background: var(--orca-card, #17191f);
       border-bottom: 1px solid var(--orca-border, #2a2d36);
       flex-shrink: 0;
     }
 
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      min-width: 0;
+      flex-wrap: nowrap;
+    }
+
     .status-pill {
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      padding: 3px 8px;
+      height: 24px;
+      padding: 0 7px;
       border-radius: 999px;
       font-size: 11px;
       font-weight: 600;
@@ -56,23 +64,26 @@
       background: #6b7280;
     }
     .status-pill.connected {
-      color: #10b981;
+      color: #059669;
       background: rgba(16, 185, 129, 0.14);
     }
+    html.dark .status-pill.connected { color: #34d399; }
     .status-pill.connected .status-dot {
       background: #10b981;
-      box-shadow: 0 0 6px rgba(16, 185, 129, 0.7);
+      box-shadow: 0 0 6px rgba(16, 185, 129, 0.75);
     }
     .status-pill.connecting .status-dot {
       background: #3b82f6;
       animation: pulse 1s infinite;
     }
 
+    .spacer { flex: 1; min-width: 4px; }
+
     .tab-select {
       flex: 1;
-      min-width: 80px;
-      height: 26px;
-      padding: 0 6px;
+      min-width: 0;
+      height: 24px;
+      padding: 0 5px;
       border-radius: var(--orca-radius, 6px);
       border: 1px solid var(--orca-input, #2e323d);
       background: var(--orca-background, #0f1115);
@@ -85,9 +96,9 @@
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 4px;
-      height: 26px;
-      padding: 0 8px;
+      gap: 3px;
+      height: 24px;
+      padding: 0 7px;
       border-radius: var(--orca-radius, 6px);
       border: 1px solid var(--orca-border, #2a2d36);
       background: var(--orca-secondary, #232630);
@@ -103,52 +114,45 @@
       background: var(--orca-accent, #2e3340);
     }
     .btn:disabled {
-      opacity: 0.45;
+      opacity: 0.42;
       cursor: not-allowed;
     }
     .btn.icon {
-      width: 26px;
+      width: 24px;
       padding: 0;
+      font-size: 12px;
     }
     .btn.primary {
-      background: var(--orca-primary, #2563eb);
+      background: var(--orca-primary, #111827);
       color: var(--orca-primary-foreground, #ffffff);
       border-color: transparent;
     }
-    .btn.primary:hover:not(:disabled) {
-      opacity: 0.92;
-    }
+    .btn.primary:hover:not(:disabled) { opacity: 0.9; }
     .btn.active {
       border-color: var(--orca-ring, #3b82f6);
-      background: rgba(59, 130, 246, 0.18);
-      color: #60a5fa;
+      background: rgba(59, 130, 246, 0.16);
+      color: #2563eb;
     }
+    html.dark .btn.active { color: #60a5fa; }
     .btn.takeover-on {
       background: rgba(245, 158, 11, 0.18);
       border-color: #f59e0b;
-      color: #f59e0b;
+      color: #d97706;
       font-weight: 600;
     }
+    html.dark .btn.takeover-on { color: #fbbf24; }
     .btn.takeover-off {
       background: rgba(16, 185, 129, 0.12);
       border-color: rgba(16, 185, 129, 0.4);
-      color: #10b981;
+      color: #059669;
     }
+    html.dark .btn.takeover-off { color: #34d399; }
 
-    .nav-bar {
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      padding: 5px 8px;
-      background: var(--orca-card, #17191f);
-      border-bottom: 1px solid var(--orca-border, #2a2d36);
-      flex-shrink: 0;
-    }
     .url-input {
       flex: 1;
-      min-width: 60px;
-      height: 26px;
-      padding: 0 8px;
+      min-width: 0;
+      height: 24px;
+      padding: 0 7px;
       border-radius: var(--orca-radius, 6px);
       border: 1px solid var(--orca-input, #2e323d);
       background: var(--orca-background, #0f1115);
@@ -157,56 +161,61 @@
       font-size: 11px;
       outline: none;
     }
-    .url-input:focus {
-      border-color: var(--orca-ring, #3b82f6);
-    }
+    .url-input:focus { border-color: var(--orca-ring, #3b82f6); }
 
     .preset-select {
-      height: 26px;
+      height: 24px;
       padding: 0 4px;
       border-radius: var(--orca-radius, 6px);
       border: 1px solid var(--orca-input, #2e323d);
       background: var(--orca-background, #0f1115);
       color: var(--orca-foreground, #e5e7eb);
       font-size: 11px;
+      flex-shrink: 0;
     }
 
-    /* Live Small Screen Viewport */
+    /* Live Small Screen Stage */
     .stage-wrap {
       position: relative;
       flex: 1;
-      min-height: 200px;
+      min-height: 180px;
       display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
+      padding: 10px 8px;
+      gap: 8px;
       overflow: hidden;
-      background: #0a0c10;
+      background: var(--orca-muted, #f3f4f6);
       border: 2px solid transparent;
-      transition: border-color 0.2s ease;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
     }
+    html.dark .stage-wrap { background: #0c0e13; }
     .stage-wrap.ai-busy {
       border-color: #3b82f6;
-      box-shadow: inset 0 0 18px rgba(59, 130, 246, 0.25);
+      box-shadow: inset 0 0 18px rgba(59, 130, 246, 0.22);
     }
     .stage-wrap.paused {
       border-color: #f59e0b;
-      box-shadow: inset 0 0 16px rgba(245, 158, 11, 0.18);
+      box-shadow: inset 0 0 16px rgba(245, 158, 11, 0.2);
     }
 
     .viewport-box {
       position: relative;
       display: none;
       max-width: 100%;
-      max-height: 100%;
+      max-height: calc(100% - 26px);
       outline: none;
       cursor: default;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--orca-border, #d1d5db);
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.14);
+      background: #ffffff;
     }
-    .viewport-box.visible {
-      display: inline-block;
-    }
-    .viewport-box.inspect-mode {
-      cursor: crosshair;
-    }
+    .viewport-box.visible { display: inline-block; }
+    .viewport-box.inspect-mode { cursor: crosshair; }
+
     .viewport-img {
       display: block;
       max-width: 100%;
@@ -215,10 +224,21 @@
       height: auto;
       object-fit: contain;
       pointer-events: none;
-      border-radius: 3px;
     }
 
-    /* Hidden IME input for smooth Chinese typing inside small screen */
+    .stage-caption {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      max-width: 100%;
+      font-size: 10.5px;
+      color: var(--orca-muted-foreground, #6b7280);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .stage-caption.visible { display: flex; }
+
     .ime-sink {
       position: absolute;
       left: 0;
@@ -233,29 +253,29 @@
     .ai-cursor {
       position: absolute;
       pointer-events: none;
-      transform: translate(-4px, -4px);
+      transform: translate(-5px, -5px);
       transition: left 0.22s cubic-bezier(0.22, 1, 0.36, 1), top 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.25s ease;
       opacity: 0;
       z-index: 20;
     }
     .ai-cursor.show { opacity: 1; }
     .ai-cursor-dot {
-      width: 14px;
-      height: 14px;
+      width: 13px;
+      height: 13px;
       border-radius: 50%;
-      background: #3b82f6;
+      background: #2563eb;
       border: 2px solid #ffffff;
-      box-shadow: 0 2px 10px rgba(59, 130, 246, 0.85);
+      box-shadow: 0 2px 10px rgba(37, 99, 235, 0.85);
     }
     .ai-cursor-label {
       position: absolute;
-      left: 16px;
-      top: -2px;
+      left: 14px;
+      top: -4px;
       padding: 2px 7px;
       border-radius: 999px;
       background: rgba(15, 23, 42, 0.92);
       color: #f8fafc;
-      border: 1px solid rgba(96, 165, 250, 0.6);
+      border: 1px solid rgba(96, 165, 250, 0.7);
       font-size: 10px;
       font-weight: 600;
       white-space: nowrap;
@@ -267,20 +287,18 @@
       width: 34px;
       height: 34px;
       border-radius: 50%;
-      border: 2px solid #60a5fa;
+      border: 2px solid #3b82f6;
       transform: translate(-50%, -50%) scale(0.2);
       opacity: 0;
       z-index: 19;
     }
-    .ai-ripple.animate {
-      animation: ripple 0.55s ease-out forwards;
-    }
+    .ai-ripple.animate { animation: ripple 0.55s ease-out forwards; }
 
     .inspect-box {
       position: absolute;
       pointer-events: none;
       border: 1.5px solid #10b981;
-      background: rgba(16, 185, 129, 0.14);
+      background: rgba(16, 185, 129, 0.16);
       display: none;
       z-index: 18;
     }
@@ -290,46 +308,51 @@
       top: 8px;
       left: 50%;
       transform: translateX(-50%);
-      padding: 4px 10px;
+      max-width: calc(100% - 16px);
+      padding: 3px 10px;
       border-radius: 999px;
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 600;
       z-index: 25;
       pointer-events: none;
       display: none;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
       backdrop-filter: blur(8px);
     }
     .floating-banner.ai {
       display: inline-flex;
-      background: rgba(37, 99, 235, 0.88);
+      background: rgba(37, 99, 235, 0.9);
       color: #ffffff;
     }
     .floating-banner.paused {
       display: inline-flex;
-      background: rgba(245, 158, 11, 0.92);
+      background: rgba(245, 158, 11, 0.94);
       color: #111827;
     }
 
-    /* Empty / Onboarding State */
+    /* Onboarding Empty State */
     .empty-state {
+      width: 100%;
       max-width: 340px;
-      padding: 18px 16px;
+      padding: 14px 12px;
       border-radius: 10px;
       background: var(--orca-card, #17191f);
       border: 1px solid var(--orca-border, #2a2d36);
-      text-align: left;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 9px;
     }
     .empty-state.hidden { display: none; }
     .empty-title {
-      font-size: 14px;
+      font-size: 13px;
       font-weight: 700;
       color: var(--orca-card-foreground, #f3f4f6);
     }
     .empty-desc {
-      font-size: 11.5px;
+      font-size: 11px;
       line-height: 1.5;
       color: var(--orca-muted-foreground, #9ca3af);
     }
@@ -337,12 +360,11 @@
       display: flex;
       flex-direction: column;
       gap: 6px;
-      margin-top: 2px;
     }
     .empty-actions .btn {
-      height: 30px;
+      height: 29px;
+      font-size: 11.5px;
       justify-content: center;
-      font-size: 12px;
     }
     .empty-hint {
       font-size: 10.5px;
@@ -355,31 +377,32 @@
     .empty-hint code {
       font-family: var(--orca-font-mono, ui-monospace, monospace);
       color: var(--orca-foreground, #e5e7eb);
+      word-break: break-all;
       user-select: text;
     }
     .error-banner {
-      font-size: 11px;
-      color: #f87171;
-      background: rgba(239, 68, 68, 0.12);
-      border: 1px solid rgba(239, 68, 68, 0.3);
+      font-size: 10.5px;
+      line-height: 1.4;
+      color: #dc2626;
+      background: rgba(239, 68, 68, 0.1);
+      border: 1px solid rgba(239, 68, 68, 0.28);
       padding: 6px 8px;
       border-radius: 6px;
       display: none;
     }
+    html.dark .error-banner { color: #f87171; }
     .error-banner.show { display: block; }
 
     /* Bottom Drawer */
     .drawer {
-      height: 176px;
+      height: 186px;
       display: flex;
       flex-direction: column;
       background: var(--orca-card, #17191f);
       border-top: 1px solid var(--orca-border, #2a2d36);
       flex-shrink: 0;
     }
-    .drawer.collapsed {
-      height: 30px;
-    }
+    .drawer.collapsed { height: 30px; }
     .drawer-tabs {
       display: flex;
       align-items: center;
@@ -388,19 +411,24 @@
       height: 30px;
       border-bottom: 1px solid var(--orca-border, #2a2d36);
       flex-shrink: 0;
+      overflow-x: auto;
+      scrollbar-width: none;
     }
+    .drawer-tabs::-webkit-scrollbar { display: none; }
     .dtab {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
-      height: 24px;
-      padding: 0 8px;
+      gap: 3px;
+      height: 22px;
+      padding: 0 6px;
       border: none;
       border-radius: 5px;
       background: transparent;
       color: var(--orca-muted-foreground, #9ca3af);
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 500;
+      white-space: nowrap;
+      flex-shrink: 0;
       cursor: pointer;
     }
     .dtab.active {
@@ -409,16 +437,15 @@
       font-weight: 600;
     }
     .badge {
-      padding: 0 5px;
+      padding: 0 4px;
       border-radius: 999px;
-      font-size: 10px;
+      font-size: 9.5px;
       font-weight: 700;
-      background: rgba(239, 68, 68, 0.2);
-      color: #f87171;
+      background: rgba(239, 68, 68, 0.18);
+      color: #ef4444;
       display: none;
     }
     .badge.show { display: inline-block; }
-    .drawer-spacer { flex: 1; }
     .drawer-body {
       flex: 1;
       overflow-y: auto;
@@ -431,48 +458,49 @@
     .log-row {
       display: flex;
       align-items: baseline;
-      gap: 6px;
-      padding: 3px 4px;
+      gap: 5px;
+      padding: 3px 2px;
       border-bottom: 1px solid rgba(128, 128, 128, 0.12);
       font-family: var(--orca-font-mono, ui-monospace, monospace);
       font-size: 10.5px;
       line-height: 1.4;
     }
     .tag {
-      padding: 0 5px;
+      padding: 0 4px;
       border-radius: 4px;
-      font-size: 10px;
+      font-size: 9.5px;
       font-weight: 600;
       flex-shrink: 0;
     }
-    .tag.ai { background: rgba(59, 130, 246, 0.18); color: #60a5fa; }
-    .tag.user { background: rgba(16, 185, 129, 0.18); color: #34d399; }
-    .tag.system { background: rgba(156, 163, 175, 0.18); color: #9ca3af; }
-    .tag.error { background: rgba(239, 68, 68, 0.2); color: #f87171; }
-    .tag.warning { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
-    .log-time { color: var(--orca-muted-foreground, #6b7280); flex-shrink: 0; }
-    .log-text { flex: 1; word-break: break-all; }
+    .tag.ai { background: rgba(59, 130, 246, 0.18); color: #2563eb; }
+    html.dark .tag.ai { color: #60a5fa; }
+    .tag.user { background: rgba(16, 185, 129, 0.18); color: #059669; }
+    html.dark .tag.user { color: #34d399; }
+    .tag.system { background: rgba(156, 163, 175, 0.2); color: #6b7280; }
+    .tag.error { background: rgba(239, 68, 68, 0.18); color: #dc2626; }
+    html.dark .tag.error { color: #f87171; }
+    .tag.warning { background: rgba(245, 158, 11, 0.2); color: #d97706; }
+    .log-time { color: var(--orca-muted-foreground, #6b7280); flex-shrink: 0; font-size: 10px; }
+    .log-text { flex: 1; word-break: break-word; }
     .muted-empty {
       color: var(--orca-muted-foreground, #6b7280);
-      padding: 16px 4px;
+      padding: 16px 6px;
       text-align: center;
+      font-size: 11px;
+      line-height: 1.5;
     }
 
-    .mcp-card {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
+    .mcp-card { display: flex; flex-direction: column; gap: 7px; }
     .mcp-row {
       display: flex;
       align-items: center;
       gap: 6px;
-      padding: 6px 8px;
+      padding: 5px 7px;
       border-radius: 6px;
       background: var(--orca-background, #0f1115);
       border: 1px solid var(--orca-border, #2a2d36);
       font-family: var(--orca-font-mono, ui-monospace, monospace);
-      font-size: 11px;
+      font-size: 10.5px;
     }
     .mcp-row span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -482,40 +510,49 @@
     }
     @keyframes ripple {
       0% { transform: translate(-50%, -50%) scale(0.2); opacity: 0.95; }
-      100% { transform: translate(-50%, -50%) scale(1.6); opacity: 0; }
+      100% { transform: translate(-50%, -50%) scale(1.65); opacity: 0; }
     }
   </style>
 </head>
 <body>
   <div class="app">
-    <div class="topbar">
-      <div id="statusPill" class="status-pill">
-        <span class="status-dot"></span>
-        <span id="statusText">未连接</span>
+    <div class="header-stack">
+      <!-- Row 1: Connection Status + Human Takeover + Quick Tools -->
+      <div class="row">
+        <div id="statusPill" class="status-pill">
+          <span class="status-dot"></span>
+          <span id="statusText">未连接</span>
+        </div>
+        <div class="spacer"></div>
+        <button id="btnTakeover" class="btn takeover-off" title="快捷键 Cmd+Alt+P：随时暂停 AI，改为手动在小屏操作">
+          🤖 AI可控
+        </button>
+        <button id="btnInspect" class="btn icon" title="点击小屏检查元素选择器" disabled>🎯</button>
+        <button id="btnShot" class="btn icon" title="保存高清 PNG 截图" disabled>📸</button>
+        <button id="btnConn" class="btn icon" title="连接 / 断开 Chrome">🔌</button>
       </div>
-      <select id="tabSelect" class="tab-select" title="切换真实 Chrome 标签页" disabled>
-        <option value="">暂无标签页</option>
-      </select>
-      <button id="btnNewTab" class="btn icon" title="新建标签页" disabled>+</button>
-      <button id="btnCloseTab" class="btn icon" title="关闭当前标签页" disabled>×</button>
-      <button id="btnTakeover" class="btn takeover-off" title="快捷键 Cmd+Alt+P：随时暂停 AI，改为手动在小屏操作">
-        🤖 AI 可控
-      </button>
-    </div>
 
-    <div class="nav-bar">
-      <button id="btnBack" class="btn icon" title="后退" disabled>←</button>
-      <button id="btnForward" class="btn icon" title="前进" disabled>→</button>
-      <button id="btnReload" class="btn icon" title="刷新" disabled>↻</button>
-      <input id="urlInput" class="url-input" placeholder="输入网址并按 Enter..." disabled />
-      <select id="presetSelect" class="preset-select" title="小屏画面预设">
-        <option value="lite">省流</option>
-        <option value="balanced" selected>均衡</option>
-        <option value="sharp">高清</option>
-      </select>
-      <button id="btnInspect" class="btn icon" title="点击小屏检查元素选择器" disabled>🎯</button>
-      <button id="btnShot" class="btn icon" title="保存高清 PNG 截图" disabled>📸</button>
-      <button id="btnConn" class="btn icon" title="连接 / 断开 Chrome">🔌</button>
+      <!-- Row 2: Tab switcher -->
+      <div class="row">
+        <select id="tabSelect" class="tab-select" title="切换真实 Chrome 标签页" disabled>
+          <option value="">暂无标签页</option>
+        </select>
+        <button id="btnNewTab" class="btn icon" title="新建标签页" disabled>+</button>
+        <button id="btnCloseTab" class="btn icon" title="关闭当前标签页" disabled>×</button>
+        <select id="presetSelect" class="preset-select" title="小屏画面预设">
+          <option value="lite">省流</option>
+          <option value="balanced" selected>均衡</option>
+          <option value="sharp">高清</option>
+        </select>
+      </div>
+
+      <!-- Row 3: Navigation & Address Bar -->
+      <div class="row">
+        <button id="btnBack" class="btn icon" title="后退" disabled>←</button>
+        <button id="btnForward" class="btn icon" title="前进" disabled>→</button>
+        <button id="btnReload" class="btn icon" title="刷新" disabled>↻</button>
+        <input id="urlInput" class="url-input" placeholder="输入网址按 Enter..." disabled />
+      </div>
     </div>
 
     <div id="stageWrap" class="stage-wrap">
@@ -531,11 +568,12 @@
         </div>
         <input id="imeSink" class="ime-sink" autocomplete="off" />
       </div>
+      <div id="stageCaption" class="stage-caption">直接点击、滚轮或打字即可实时操控 Chrome</div>
 
       <div id="emptyState" class="empty-state">
         <div class="empty-title">Chrome Live Stage · 真实浏览器小屏</div>
         <div class="empty-desc">
-          直接在 Orca 侧边小屏实时观看并双向操控 Google Chrome：既能看着所有 Agent 操作，也能随时一键暂停自己点登录/验证码。
+          在 Orca 侧边小屏实时观看并双向操控 Google Chrome：既能实时看到所有 Agent 操作轨迹，也能一键暂停自己完成登录或验证。
         </div>
         <div id="errorBanner" class="error-banner"></div>
         <div class="empty-actions">
@@ -543,22 +581,20 @@
           <button id="btnConnectExisting" class="btn">🔗 连接当前已运行的 Chrome</button>
         </div>
         <div class="empty-hint">
-          想免重启直连你正在用的 Chrome？在 Chrome 地址栏打开<br />
-          <code>chrome://inspect/#remote-debugging</code><br />
-          勾选开启远程调试后，再点上方「连接当前已运行的 Chrome」即可。
+          免重启直连当前 Chrome：地址栏打开 <code>chrome://inspect/#remote-debugging</code> 勾选远程调试后再点上方「连接」。
         </div>
       </div>
     </div>
 
     <div id="drawer" class="drawer">
       <div class="drawer-tabs">
-        <button class="dtab active" data-tab="actions">AI 动作流</button>
+        <button class="dtab active" data-tab="actions">动作</button>
         <button class="dtab" data-tab="console">Console <span id="consoleBadge" class="badge">0</span></button>
         <button class="dtab" data-tab="network">Network <span id="networkBadge" class="badge">0</span></button>
-        <button class="dtab" data-tab="mcp">检查 / MCP</button>
-        <div class="drawer-spacer"></div>
-        <button id="btnClear" class="btn" style="height:22px;padding:0 6px;font-size:10px;">清空</button>
-        <button id="btnCollapse" class="btn icon" style="height:22px;width:22px;" title="折叠/展开底部面板">▾</button>
+        <button class="dtab" data-tab="mcp">MCP</button>
+        <div class="spacer"></div>
+        <button id="btnClear" class="btn" style="height:20px;padding:0 5px;font-size:10px;">清空</button>
+        <button id="btnCollapse" class="btn icon" style="height:20px;width:20px;" title="折叠/展开">▾</button>
       </div>
       <div id="drawerBody" class="drawer-body"></div>
     </div>

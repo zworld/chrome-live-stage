@@ -247,14 +247,19 @@ export class CdpPageClient {
     const targets = (await res.json()) as ChromeTabInfo[]
     return targets
       .filter((t) => t.type === 'page' && !t.url.startsWith('devtools://'))
-      .map((t) => ({
-        id: t.id,
-        title: t.title || t.url || 'Untitled',
-        url: t.url || 'about:blank',
-        type: t.type,
-        faviconUrl: t.faviconUrl,
-        webSocketDebuggerUrl: t.webSocketDebuggerUrl
-      }))
+      .map((t) => {
+        const info: ChromeTabInfo = {
+          id: t.id,
+          title: t.title || t.url || 'Untitled',
+          url: t.url || 'about:blank',
+          type: t.type
+        }
+        if (typeof t.faviconUrl === 'string' && t.faviconUrl) info.faviconUrl = t.faviconUrl
+        if (typeof t.webSocketDebuggerUrl === 'string' && t.webSocketDebuggerUrl) {
+          info.webSocketDebuggerUrl = t.webSocketDebuggerUrl
+        }
+        return info
+      })
   }
 
   async createTab(url = 'about:blank'): Promise<ChromeTabInfo> {
