@@ -1,0 +1,201 @@
+import http from 'node:http'
+
+export interface McpToolDef {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+}
+
+export interface McpBridgeHandlers {
+  listTools: () => McpToolDef[]
+  callTool: (name: string, args: Record<string, unknown>) => Promise<unknown>
+  getStatus: () => unknown
+  onLog: (msg: string) => void
+}
+
+type JsonRpcRequest = {
+  jsonrpc?: string
+  id?: string | number | null
+  method: string
+  params?: Record<string, unknown>
+}
+
+function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    let raw = ''
+    let bytes = 0
+    req.on('data', (chunk: Buffer) => {
+      bytes += chunk.length
+      if (bytes > 2 * 1024 * 1024) {
+        reject(new Error('Body too large'))
+        req.destroy()
+        return
+      }
+      raw += chunk.toString('utf8')
+    })
+    req.on('end', () => {
+      if (!raw.trim()) return resolve({})
+      try {
+        resolve(JSON.parse(raw))
+      } catch (err) {
+        reject(err)
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store'
+  })
+  res.end(JSON.stringify(body))
+}
+
+export class LocalMcpBridge {
+  private server: http.Server | null = null
+  private port = 19222
+  private handlers: McpBridgeHandlers
+
+  constructor(handlers: McpBridgeHandlers) {
+    this.handlers = handlers
+  }
+
+  get listening(): boolean {
+    return this.server !== null && this.server.listening
+  }
+
+  get url(): string {
+    return `http://127.0.0.1:${this.port}/mcp`
+  }
+
+  async start(port: number): Promise<void> {
+    if (this.server && this.port === port && this.server.listening) return
+    await this.stop()
+    this.port = port
+
+    const server = http.createServer(async (req, res) => {
+      const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${this.port}`)
+
+      if (req.method === 'GET' && reqUrl.pathname === '/health') {
+        return sendJson(res, 200, { ok: true, status: this.handlers.getStatus() })
+      }
+
+      if (req.method === 'GET' && reqUrl.pathname === '/mcp') {
+        return sendJson(res, 200, {
+          name: 'chrome-live-stage',
+          protocol: 'mcp-streamable-http',
+          status: 'ready'
+        })
+      }
+
+      if (req.method === 'DELETE' && reqUrl.pathname === '/mcp') {
+        res.writeHead(204)
+        return res.end()
+      }
+
+      if (req.method === 'POST' && reqUrl.pathname === '/mcp') {
+        let payload: JsonRpcRequest
+        try {
+          payload = (await readJsonBody(req)) as JsonRpcRequest
+        } catch {
+          return sendJson(res, 400, {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32700, message: 'Parse error' }
+          })
+        }
+
+        // Notifications have no id
+        if (payload.id === undefined) {
+          res.writeHead(202)
+          return res.end()
+        }
+
+        const response = await this.handleRpc(payload)
+        return sendJson(res, 200, response)
+      }
+
+      sendJson(res, 404, { error: 'Not Found' })
+    })
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', (err) => reject(err))
+      server.listen(port, '127.0.0.1', () => {
+        this.server = server
+        this.handlers.onLog(`MCP bridge listening on http://127.0.0.1:${port}/mcp`)
+        resolve()
+      })
+    })
+  }
+
+  async stop(): Promise<void> {
+    if (!this.server) return
+    const old = this.server
+    this.server = null
+    await new Promise<void>((resolve) => {
+      old.close(() => resolve())
+    })
+  }
+
+  async handleRpc(req: JsonRpcRequest): Promise<Record<string, unknown>> {
+    const id = req.id ?? null
+    try {
+      if (req.method === 'initialize') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: '2025-03-26',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'chrome-live-stage', version: '0.1.0' }
+          }
+        }
+      }
+
+      if (req.method === 'ping') {
+        return { jsonrpc: '2.0', id, result: {} }
+      }
+
+      if (req.method === 'tools/list') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: { tools: this.handlers.listTools() }
+        }
+      }
+
+      if (req.method === 'tools/call') {
+        const params = req.params || {}
+        const name = String(params.name || '')
+        const args = (params.arguments as Record<string, unknown> | undefined) || {}
+        const result = await this.handlers.callTool(name, args)
+        const text = typeof result === 'string' ? result : JSON.stringify(result, null, 2)
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text }]
+          }
+        }
+      }
+
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `Method not found: ${req.method}` }
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: message }]
+        }
+      }
+    }
+  }
+}

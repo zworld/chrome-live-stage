@@ -1,0 +1,110 @@
+{
+  "manifestVersion": 2,
+  "id": "chrome-live-stage",
+  "name": "Chrome Live Stage",
+  "version": "0.1.0",
+  "description": "在 Orca 侧边小屏实时直播并双向操控真实 Google Chrome，内置 AI 光标可视化、人工接管开关、Console/Network 监控与跨 Agent MCP 桥接。",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "stage",
+        "title": "Chrome Live Stage",
+        "icon": "globe",
+        "entry": "src/panel.html",
+        "ui": "html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "chrome-status",
+        "icon": "globe",
+        "text": "Chrome: 未连接",
+        "tone": "neutral",
+        "tooltip": "Chrome Live Stage — 点击连接或刷新状态",
+        "command": "chrome-live-stage.toggleConnect"
+      }
+    ],
+    "commands": [
+      {
+        "id": "chrome-live-stage.toggleConnect",
+        "title": "Chrome Live Stage: 连接 / 刷新 Chrome"
+      },
+      {
+        "id": "chrome-live-stage.launchChrome",
+        "title": "Chrome Live Stage: 启动带调试端口的 Chrome（持久化登录态）"
+      },
+      {
+        "id": "chrome-live-stage.togglePauseAi",
+        "title": "Chrome Live Stage: 切换人工接管（暂停/恢复 AI 操作）"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "chrome-live-stage.togglePauseAi",
+        "key": "Mod+Alt+P",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "cdpPort",
+        "title": "Chrome CDP 调试端口",
+        "description": "本地 Chrome 远程调试监听端口，默认 9222。",
+        "type": "integer",
+        "default": 9222,
+        "minimum": 1024,
+        "maximum": 65535
+      },
+      {
+        "key": "mcpPort",
+        "title": "内置 MCP 控制桥端口",
+        "description": "供 Orca 内所有 Agent 调用的本地 Streamable HTTP MCP 端口，默认 19222。",
+        "type": "integer",
+        "default": 19222,
+        "minimum": 1024,
+        "maximum": 65535
+      },
+      {
+        "key": "streamPreset",
+        "title": "小屏实时画质预设",
+        "description": "控制小屏画面清晰度与帧率平衡。",
+        "type": "string",
+        "default": "balanced",
+        "enum": ["lite", "balanced", "sharp"],
+        "enumLabels": ["省流流畅 (6fps)", "均衡推荐 (12fps)", "高清细节 (8fps)"]
+      },
+      {
+        "key": "autoDiscover",
+        "title": "自动探测已运行的 Chrome",
+        "description": "启动时自动检查 CDP 端口与 Chrome DevToolsActivePort。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "chromeProfileDir",
+        "title": "专用 Chrome 登录态目录（可选）",
+        "description": "一键启动 Chrome 时使用的持久化用户数据目录，留空则默认使用 ~/.orca-chrome-stage-profile。",
+        "type": "string",
+        "default": "",
+        "placeholder": "~/.orca-chrome-stage-profile"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "chrome-live-stage",
+        "url": "http://127.0.0.1:19222/mcp"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
+  ]
+}

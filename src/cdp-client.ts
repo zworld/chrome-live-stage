@@ -1,0 +1,798 @@
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import type {
+  ChromeTabInfo,
+  ConsoleLogEntry,
+  FramePayload,
+  InspectResult,
+  NetworkErrorEntry,
+  PageSnapshot,
+  SnapshotElement,
+  StreamPreset
+} from './protocol'
+
+export interface CdpEndpoint {
+  port: number
+  browserWsUrl: string
+  browserVersion: string
+  source: 'port' | 'active-port' | 'launched'
+}
+
+export interface CdpClientCallbacks {
+  onFrame: (frame: FramePayload) => void
+  onConsole: (entry: ConsoleLogEntry) => void
+  onNetworkError: (entry: NetworkErrorEntry) => void
+  onNavigation: (url: string, title: string) => void
+  onDisconnected: (reason: string) => void
+  onLog: (msg: string) => void
+}
+
+type PendingCall = {
+  resolve: (value: unknown) => void
+  reject: (err: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+export const STREAM_PRESETS: Record<
+  StreamPreset,
+  { quality: number; maxWidth: number; maxHeight: number; minFrameIntervalMs: number }
+> = {
+  lite: { quality: 45, maxWidth: 720, maxHeight: 540, minFrameIntervalMs: 165 },
+  balanced: { quality: 62, maxWidth: 960, maxHeight: 680, minFrameIntervalMs: 90 },
+  sharp: { quality: 78, maxWidth: 1280, maxHeight: 860, minFrameIntervalMs: 130 }
+}
+
+const MAX_FRAME_BASE64_BYTES = 210_000 // safely below Orca's 256 KiB post limit
+
+function nextId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`
+}
+
+export function getDefaultChromeExecutable(): string {
+  if (process.platform === 'darwin') {
+    const candidates = [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium'
+    ]
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c
+    }
+    return candidates[0]
+  }
+  if (process.platform === 'win32') {
+    return 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
+  }
+  return 'google-chrome'
+}
+
+export function getChromeActivePortPaths(): string[] {
+  const home = os.homedir()
+  if (process.platform === 'darwin') {
+    return [
+      path.join(home, 'Library/Application Support/Google/Chrome/DevToolsActivePort'),
+      path.join(home, 'Library/Application Support/Google/Chrome Canary/DevToolsActivePort'),
+      path.join(home, 'Library/Application Support/Chromium/DevToolsActivePort')
+    ]
+  }
+  if (process.platform === 'win32') {
+    const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
+    return [path.join(local, 'Google', 'Chrome', 'User Data', 'DevToolsActivePort')]
+  }
+  return [
+    path.join(home, '.config/google-chrome/DevToolsActivePort'),
+    path.join(home, '.config/chromium/DevToolsActivePort')
+  ]
+}
+
+export async function probeCdpPort(port: number, timeoutMs = 1500): Promise<CdpEndpoint | null> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: controller.signal })
+    if (!res.ok) return null
+    const data = (await res.json()) as { webSocketDebuggerUrl?: string; Browser?: string }
+    if (!data.webSocketDebuggerUrl) return null
+    return {
+      port,
+      browserWsUrl: data.webSocketDebuggerUrl,
+      browserVersion: data.Browser || 'Chrome',
+      source: 'port'
+    }
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function discoverChromeEndpoint(preferredPort: number): Promise<CdpEndpoint | null> {
+  // 1. Check preferred CDP port first
+  const direct = await probeCdpPort(preferredPort)
+  if (direct) return direct
+
+  // 2. Check Chrome 136+ DevToolsActivePort (chrome://inspect/#remote-debugging)
+  for (const filePath of getChromeActivePortPaths()) {
+    try {
+      if (!fs.existsSync(filePath)) continue
+      const lines = fs
+        .readFileSync(filePath, 'utf8')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+      const port = Number(lines[0])
+      const wsPath = lines[1]
+      if (!Number.isFinite(port) || port <= 0) continue
+      const probed = await probeCdpPort(port, 1000)
+      if (probed) return { ...probed, source: 'active-port' }
+      if (wsPath && wsPath.startsWith('/')) {
+        return {
+          port,
+          browserWsUrl: `ws://127.0.0.1:${port}${wsPath}`,
+          browserVersion: 'Chrome (Remote Debugging)',
+          source: 'active-port'
+        }
+      }
+    } catch {
+      // ignore unreadable file
+    }
+  }
+
+  return null
+}
+
+export async function launchDebugChrome(options: {
+  port: number
+  profileDir?: string
+  initialUrl?: string
+}): Promise<CdpEndpoint> {
+  const existing = await probeCdpPort(options.port, 800)
+  if (existing) return existing
+
+  const exe = getDefaultChromeExecutable()
+  if (process.platform === 'darwin' && !fs.existsSync(exe)) {
+    throw new Error(`未找到 Google Chrome 可执行文件：${exe}`)
+  }
+
+  const profileDir =
+    options.profileDir && options.profileDir.trim()
+      ? options.profileDir.trim().replace(/^~(?=\/|$)/, os.homedir())
+      : path.join(os.homedir(), '.orca-chrome-stage-profile')
+
+  fs.mkdirSync(profileDir, { recursive: true })
+
+  const args = [
+    `--remote-debugging-port=${options.port}`,
+    `--user-data-dir=${profileDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    options.initialUrl || 'about:blank'
+  ]
+
+  const child = spawn(exe, args, {
+    detached: true,
+    stdio: 'ignore'
+  })
+  child.unref()
+
+  // Wait up to 10s for CDP to come up
+  const deadline = Date.now() + 10_000
+  while (Date.now() < deadline) {
+    const endpoint = await probeCdpPort(options.port, 800)
+    if (endpoint) return { ...endpoint, source: 'launched' }
+    await new Promise((r) => setTimeout(r, 300))
+  }
+
+  throw new Error(`已尝试启动 Chrome，但在 10 秒内未检测到 127.0.0.1:${options.port} 响应`)
+}
+
+export class CdpPageClient {
+  private ws: WebSocket | null = null
+  private nextCmdId = 1
+  private pending = new Map<number, PendingCall>()
+  private callbacks: CdpClientCallbacks
+  private streaming = false
+  private preset: StreamPreset = 'balanced'
+  private lastFrameAt = 0
+  private lastViewport = { width: 1280, height: 800 }
+  private requestMeta = new Map<string, { method: string; url: string }>()
+  private lastSnapshotRefs = new Map<string, SnapshotElement>()
+  private activeEndpoint: CdpEndpoint | null = null
+  private activeTabId: string | null = null
+
+  constructor(callbacks: CdpClientCallbacks) {
+    this.callbacks = callbacks
+  }
+
+  get isConnected(): boolean {
+    return this.activeEndpoint !== null
+  }
+
+  get isAttached(): boolean {
+    return this.ws !== null && this.ws.readyState === WebSocket.OPEN
+  }
+
+  get isStreaming(): boolean {
+    return this.streaming
+  }
+
+  get endpoint(): CdpEndpoint | null {
+    return this.activeEndpoint
+  }
+
+  get currentTabId(): string | null {
+    return this.activeTabId
+  }
+
+  get viewport(): { width: number; height: number } {
+    return { ...this.lastViewport }
+  }
+
+  getRef(ref: string): SnapshotElement | undefined {
+    return this.lastSnapshotRefs.get(ref.startsWith('@') ? ref : `@${ref}`)
+  }
+
+  setEndpoint(endpoint: CdpEndpoint | null): void {
+    this.activeEndpoint = endpoint
+  }
+
+  async listTabs(): Promise<ChromeTabInfo[]> {
+    if (!this.activeEndpoint) return []
+    const res = await fetch(`http://127.0.0.1:${this.activeEndpoint.port}/json/list`)
+    if (!res.ok) throw new Error(`读取标签页列表失败 (${res.status})`)
+    const targets = (await res.json()) as ChromeTabInfo[]
+    return targets
+      .filter((t) => t.type === 'page' && !t.url.startsWith('devtools://'))
+      .map((t) => ({
+        id: t.id,
+        title: t.title || t.url || 'Untitled',
+        url: t.url || 'about:blank',
+        type: t.type,
+        faviconUrl: t.faviconUrl,
+        webSocketDebuggerUrl: t.webSocketDebuggerUrl
+      }))
+  }
+
+  async createTab(url = 'about:blank'): Promise<ChromeTabInfo> {
+    if (!this.activeEndpoint) throw new Error('尚未连接 Chrome')
+    const targetUrl = encodeURIComponent(url)
+    const res = await fetch(`http://127.0.0.1:${this.activeEndpoint.port}/json/new?${targetUrl}`, {
+      method: 'PUT'
+    }).catch(() => fetch(`http://127.0.0.1:${this.activeEndpoint!.port}/json/new?${targetUrl}`))
+    if (!res.ok) throw new Error(`新建标签页失败 (${res.status})`)
+    const tab = (await res.json()) as ChromeTabInfo
+    return tab
+  }
+
+  async closeTab(tabId: string): Promise<void> {
+    if (!this.activeEndpoint) throw new Error('尚未连接 Chrome')
+    await fetch(`http://127.0.0.1:${this.activeEndpoint.port}/json/close/${encodeURIComponent(tabId)}`)
+    if (this.activeTabId === tabId) {
+      this.detach()
+    }
+  }
+
+  async attachToTab(tab: ChromeTabInfo, preset: StreamPreset = this.preset): Promise<void> {
+    this.detach()
+    this.preset = preset
+    if (!tab.webSocketDebuggerUrl) {
+      throw new Error('该标签页未提供 WebSocket 调试地址，可能已被其他 DevTools 占用')
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(tab.webSocketDebuggerUrl!)
+      const timer = setTimeout(() => {
+        ws.close()
+        reject(new Error('连接 Chrome 标签页 WebSocket 超时'))
+      }, 6000)
+
+      ws.addEventListener('open', () => {
+        clearTimeout(timer)
+        this.ws = ws
+        this.activeTabId = tab.id
+        resolve()
+      })
+
+      ws.addEventListener('error', () => {
+        clearTimeout(timer)
+        reject(new Error('无法建立 Chrome CDP WebSocket 连接'))
+      })
+
+      ws.addEventListener('message', (ev) => {
+        this.handleMessage(String(ev.data))
+      })
+
+      ws.addEventListener('close', () => {
+        if (this.ws === ws) {
+          this.ws = null
+          this.streaming = false
+          this.rejectAllPending(new Error('Chrome 标签页连接已断开'))
+          this.callbacks.onDisconnected('tab_closed')
+        }
+      })
+    })
+
+    // Enable core CDP domains
+    await Promise.allSettled([
+      this.send('Page.enable'),
+      this.send('Runtime.enable'),
+      this.send('Network.enable'),
+      this.send('Log.enable')
+    ])
+
+    await this.refreshViewportMetrics()
+    await this.startScreencast(preset)
+  }
+
+  detach(): void {
+    this.streaming = false
+    this.activeTabId = null
+    this.requestMeta.clear()
+    if (this.ws) {
+      const old = this.ws
+      this.ws = null
+      try {
+        old.close()
+      } catch {
+        // ignore
+      }
+    }
+    this.rejectAllPending(new Error('已断开标签页连接'))
+  }
+
+  disconnectAll(): void {
+    this.detach()
+    this.activeEndpoint = null
+  }
+
+  async startScreencast(preset: StreamPreset): Promise<void> {
+    this.preset = preset
+    if (!this.isAttached) return
+    const cfg = STREAM_PRESETS[preset]
+    try {
+      await this.send('Page.stopScreencast')
+    } catch {
+      // ignore if not started
+    }
+    await this.send('Page.startScreencast', {
+      format: 'jpeg',
+      quality: cfg.quality,
+      maxWidth: cfg.maxWidth,
+      maxHeight: cfg.maxHeight,
+      everyNthFrame: 1
+    })
+    this.streaming = true
+  }
+
+  async stopScreencast(): Promise<void> {
+    this.streaming = false
+    if (!this.isAttached) return
+    await this.send('Page.stopScreencast').catch(() => {})
+  }
+
+  async refreshViewportMetrics(): Promise<{ width: number; height: number }> {
+    if (!this.isAttached) return this.lastViewport
+    try {
+      const metrics = (await this.send('Page.getLayoutMetrics')) as {
+        cssVisualViewport?: { clientWidth?: number; clientHeight?: number }
+        layoutViewport?: { clientWidth?: number; clientHeight?: number }
+      }
+      const w = Math.round(
+        metrics.cssVisualViewport?.clientWidth || metrics.layoutViewport?.clientWidth || 1280
+      )
+      const h = Math.round(
+        metrics.cssVisualViewport?.clientHeight || metrics.layoutViewport?.clientHeight || 800
+      )
+      if (w > 0 && h > 0) this.lastViewport = { width: w, height: h }
+    } catch {
+      // keep previous metrics
+    }
+    return this.lastViewport
+  }
+
+  async send(method: string, params?: Record<string, unknown>, timeoutMs = 15_000): Promise<unknown> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error('未连接到 Chrome 标签页')
+    }
+    const id = this.nextCmdId++
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error(`CDP 命令超时: ${method}`))
+      }, timeoutMs)
+
+      this.pending.set(id, { resolve, reject, timer })
+      this.ws!.send(JSON.stringify({ id, method, params: params || {} }))
+    })
+  }
+
+  async navigate(url: string): Promise<{ url: string }> {
+    let normalized = url.trim()
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(normalized)) {
+      normalized = normalized.includes('.') || normalized.startsWith('localhost')
+        ? `https://${normalized}`
+        : `https://www.google.com/search?q=${encodeURIComponent(normalized)}`
+    }
+    await this.send('Page.navigate', { url: normalized })
+    return { url: normalized }
+  }
+
+  async history(direction: 'back' | 'forward'): Promise<void> {
+    const res = (await this.send('Page.getNavigationHistory')) as {
+      currentIndex: number
+      entries: { id: number }[]
+    }
+    const nextIdx = direction === 'back' ? res.currentIndex - 1 : res.currentIndex + 1
+    if (nextIdx >= 0 && nextIdx < res.entries.length) {
+      await this.send('Page.navigateToHistoryEntry', { entryId: res.entries[nextIdx].id })
+    }
+  }
+
+  async reload(): Promise<void> {
+    await this.send('Page.reload')
+  }
+
+  async dispatchMouse(input: {
+    type: 'mousePressed' | 'mouseReleased' | 'mouseMoved'
+    x: number
+    y: number
+    button?: 'left' | 'right' | 'middle' | 'none'
+    clickCount?: number
+  }): Promise<void> {
+    await this.send('Input.dispatchMouseEvent', {
+      type: input.type,
+      x: Math.round(input.x),
+      y: Math.round(input.y),
+      button: input.button || (input.type === 'mouseMoved' ? 'none' : 'left'),
+      clickCount: input.clickCount ?? (input.type === 'mouseMoved' ? 0 : 1)
+    })
+  }
+
+  async clickAt(x: number, y: number, clickCount = 1): Promise<void> {
+    await this.dispatchMouse({ type: 'mouseMoved', x, y, button: 'none', clickCount: 0 })
+    await this.dispatchMouse({ type: 'mousePressed', x, y, button: 'left', clickCount })
+    await this.dispatchMouse({ type: 'mouseReleased', x, y, button: 'left', clickCount })
+  }
+
+  async dispatchWheel(x: number, y: number, deltaX: number, deltaY: number): Promise<void> {
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x: Math.round(x),
+      y: Math.round(y),
+      deltaX: Math.round(deltaX),
+      deltaY: Math.round(deltaY)
+    })
+  }
+
+  async dispatchKey(input: {
+    type: 'keyDown' | 'keyUp'
+    key: string
+    code?: string
+    text?: string
+    windowsVirtualKeyCode?: number
+    modifiers?: number
+  }): Promise<void> {
+    await this.send('Input.dispatchKeyEvent', {
+      type: input.type,
+      key: input.key,
+      code: input.code,
+      text: input.text,
+      windowsVirtualKeyCode: input.windowsVirtualKeyCode,
+      modifiers: input.modifiers || 0
+    })
+  }
+
+  async pressNamedKey(key: string): Promise<void> {
+    const map: Record<string, { code: string; vk: number; text?: string }> = {
+      Enter: { code: 'Enter', vk: 13, text: '\r' },
+      Return: { code: 'Enter', vk: 13, text: '\r' },
+      Tab: { code: 'Tab', vk: 9 },
+      Escape: { code: 'Escape', vk: 27 },
+      Backspace: { code: 'Backspace', vk: 8 },
+      ArrowDown: { code: 'ArrowDown', vk: 40 },
+      ArrowUp: { code: 'ArrowUp', vk: 38 },
+      ArrowLeft: { code: 'ArrowLeft', vk: 37 },
+      ArrowRight: { code: 'ArrowRight', vk: 39 },
+      Space: { code: 'Space', vk: 32, text: ' ' }
+    }
+    const info = map[key] || { code: key, vk: key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0 }
+    await this.dispatchKey({
+      type: 'keyDown',
+      key: key === 'Return' ? 'Enter' : key === 'Space' ? ' ' : key,
+      code: info.code,
+      windowsVirtualKeyCode: info.vk,
+      text: info.text
+    })
+    await this.dispatchKey({
+      type: 'keyUp',
+      key: key === 'Return' ? 'Enter' : key === 'Space' ? ' ' : key,
+      code: info.code,
+      windowsVirtualKeyCode: info.vk
+    })
+  }
+
+  async insertText(text: string): Promise<void> {
+    await this.send('Input.insertText', { text })
+  }
+
+  async evalJs<T = unknown>(expression: string): Promise<T> {
+    const res = (await this.send('Runtime.evaluate', {
+      expression,
+      returnByValue: true,
+      awaitPromise: true
+    })) as {
+      result?: { value?: T; description?: string }
+      exceptionDetails?: { text?: string; exception?: { description?: string } }
+    }
+    if (res.exceptionDetails) {
+      throw new Error(
+        res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'JS 执行异常'
+      )
+    }
+    return res.result?.value as T
+  }
+
+  async getPageSnapshot(maxElements = 80): Promise<PageSnapshot> {
+    await this.refreshViewportMetrics()
+    const snapshot = await this.evalJs<PageSnapshot>(`(() => {
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      const selector = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="textbox"],[contenteditable="true"],[onclick]';
+      const nodes = Array.from(document.querySelectorAll(selector));
+      const elements = [];
+      let idx = 1;
+      for (const el of nodes) {
+        if (elements.length >= ${Math.max(10, Math.min(200, maxElements))}) break;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 4 || rect.height < 4) continue;
+        if (rect.bottom < 0 || rect.top > vh || rect.right < 0 || rect.left > vw) continue;
+        const style = window.getComputedStyle(el);
+        if (style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0) continue;
+        const label = (
+          el.getAttribute('aria-label') ||
+          el.getAttribute('placeholder') ||
+          el.getAttribute('title') ||
+          (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim() ||
+          el.getAttribute('name') ||
+          ''
+        ).slice(0, 80);
+        const tag = el.tagName.toLowerCase();
+        const role = el.getAttribute('role') || tag;
+        const item = {
+          ref: '@e' + (idx++),
+          tag,
+          role,
+          name: label || tag,
+          x: Math.round(rect.left + rect.width / 2),
+          y: Math.round(rect.top + rect.height / 2),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height)
+        };
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+          item.type = el.getAttribute('type') || tag;
+          if (item.type !== 'password') item.value = String(el.value || '').slice(0, 80);
+        }
+        if (tag === 'a' && el.getAttribute('href')) {
+          item.href = String(el.getAttribute('href')).slice(0, 120);
+        }
+        elements.push(item);
+      }
+      const textPreview = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 1200);
+      return {
+        url: location.href,
+        title: document.title || location.href,
+        viewport: { width: vw, height: vh },
+        elements,
+        textPreview
+      };
+    })()`)
+
+    this.lastSnapshotRefs.clear()
+    for (const el of snapshot.elements || []) {
+      this.lastSnapshotRefs.set(el.ref, el)
+    }
+    this.lastViewport = snapshot.viewport
+    return snapshot
+  }
+
+  async resolveTargetPoint(target: {
+    ref?: string
+    selector?: string
+    x?: number
+    y?: number
+  }): Promise<{ x: number; y: number; label: string }> {
+    if (typeof target.x === 'number' && typeof target.y === 'number') {
+      return { x: target.x, y: target.y, label: `(${Math.round(target.x)}, ${Math.round(target.y)})` }
+    }
+    if (target.ref) {
+      const normalized = target.ref.startsWith('@') ? target.ref : `@${target.ref}`
+      const found = this.lastSnapshotRefs.get(normalized)
+      if (!found) {
+        throw new Error(`未找到元素引用 ${normalized}，请先调用 chrome_snapshot 获取最新页面元素`)
+      }
+      return { x: found.x, y: found.y, label: `${found.name} (${normalized})` }
+    }
+    if (target.selector) {
+      const found = await this.evalJs<{ x: number; y: number; label: string } | null>(`(() => {
+        const el = document.querySelector(${JSON.stringify(target.selector)});
+        if (!el) return null;
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        const r = el.getBoundingClientRect();
+        const txt = (el.getAttribute('aria-label') || el.innerText || el.tagName).trim().slice(0, 40);
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), label: txt };
+      })()`)
+      if (!found) throw new Error(`未匹配到选择器: ${target.selector}`)
+      return found
+    }
+    throw new Error('请提供 ref、selector 或 (x, y) 坐标')
+  }
+
+  async inspectAt(x: number, y: number): Promise<InspectResult | null> {
+    return await this.evalJs<InspectResult | null>(`(() => {
+      const el = document.elementFromPoint(${Math.round(x)}, ${Math.round(y)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      const tag = el.tagName.toLowerCase();
+      let selector = tag;
+      if (el.id) selector = '#' + CSS.escape(el.id);
+      else if (el.classList && el.classList.length > 0) {
+        selector = tag + '.' + Array.from(el.classList).slice(0, 3).map((c) => CSS.escape(c)).join('.');
+      }
+      return {
+        tag,
+        selector,
+        id: el.id || '',
+        classes: Array.from(el.classList || []).join(' '),
+        text: (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120),
+        href: el.getAttribute('href') || undefined,
+        rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
+      };
+    })()`)
+  }
+
+  async captureScreenshotPng(): Promise<string> {
+    const res = (await this.send('Page.captureScreenshot', { format: 'png' })) as { data: string }
+    return res.data
+  }
+
+  private rejectAllPending(err: Error): void {
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer)
+      p.reject(err)
+    }
+    this.pending.clear()
+  }
+
+  private handleMessage(raw: string): void {
+    let msg: { id?: number; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { message?: string } }
+    try {
+      msg = JSON.parse(raw)
+    } catch {
+      return
+    }
+
+    if (typeof msg.id === 'number') {
+      const pending = this.pending.get(msg.id)
+      if (!pending) return
+      this.pending.delete(msg.id)
+      clearTimeout(pending.timer)
+      if (msg.error) {
+        pending.reject(new Error(msg.error.message || 'CDP error'))
+      } else {
+        pending.resolve(msg.result)
+      }
+      return
+    }
+
+    if (!msg.method) return
+    const p = msg.params || {}
+
+    if (msg.method === 'Page.screencastFrame') {
+      const sessionId = Number(p.sessionId)
+      const data = String(p.data || '')
+      const meta = (p.metadata || {}) as { deviceWidth?: number; deviceHeight?: number }
+      // Always ACK promptly so Chrome keeps pushing frames
+      void this.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
+
+      const now = Date.now()
+      const minInterval = STREAM_PRESETS[this.preset].minFrameIntervalMs
+      if (now - this.lastFrameAt < minInterval) return
+      if (data.length === 0 || data.length > MAX_FRAME_BASE64_BYTES) return
+      this.lastFrameAt = now
+
+      const width = Math.round(meta.deviceWidth || this.lastViewport.width)
+      const height = Math.round(meta.deviceHeight || this.lastViewport.height)
+      if (width > 0 && height > 0) this.lastViewport = { width, height }
+      this.callbacks.onFrame({ data, width, height, timestamp: now })
+      return
+    }
+
+    if (msg.method === 'Page.frameNavigated') {
+      const frame = p.frame as { parentId?: string; url?: string } | undefined
+      if (frame && !frame.parentId && frame.url) {
+        this.callbacks.onNavigation(frame.url, '')
+      }
+      return
+    }
+
+    if (msg.method === 'Runtime.consoleAPICalled') {
+      const type = String(p.type || 'log')
+      const args = (p.args as { value?: unknown; description?: string }[] | undefined) || []
+      const text = args
+        .map((a) => (a.value !== undefined ? String(a.value) : a.description || ''))
+        .join(' ')
+        .slice(0, 400)
+      const level =
+        type === 'error'
+          ? 'error'
+          : type === 'warning' || type === 'warn'
+            ? 'warning'
+            : type === 'info'
+              ? 'info'
+              : type === 'debug'
+                ? 'debug'
+                : 'log'
+      this.callbacks.onConsole({ id: nextId('con'), level, text, timestamp: Date.now() })
+      return
+    }
+
+    if (msg.method === 'Runtime.exceptionThrown') {
+      const details = (p.exceptionDetails || {}) as {
+        text?: string
+        exception?: { description?: string }
+      }
+      const text = (details.exception?.description || details.text || 'Uncaught exception').slice(0, 400)
+      this.callbacks.onConsole({ id: nextId('con'), level: 'error', text, timestamp: Date.now() })
+      return
+    }
+
+    if (msg.method === 'Network.requestWillBeSent') {
+      const reqId = String(p.requestId || '')
+      const req = (p.request || {}) as { method?: string; url?: string }
+      if (reqId && req.url) {
+        this.requestMeta.set(reqId, { method: req.method || 'GET', url: req.url })
+        if (this.requestMeta.size > 300) {
+          const firstKey = this.requestMeta.keys().next().value
+          if (firstKey) this.requestMeta.delete(firstKey)
+        }
+      }
+      return
+    }
+
+    if (msg.method === 'Network.responseReceived') {
+      const reqId = String(p.requestId || '')
+      const resp = (p.response || {}) as { status?: number; statusText?: string; url?: string }
+      if (typeof resp.status === 'number' && resp.status >= 400) {
+        const meta = this.requestMeta.get(reqId)
+        this.callbacks.onNetworkError({
+          id: nextId('net'),
+          method: meta?.method || 'GET',
+          status: resp.status,
+          url: (resp.url || meta?.url || '').slice(0, 260),
+          reason: resp.statusText || `HTTP ${resp.status}`,
+          timestamp: Date.now()
+        })
+      }
+      return
+    }
+
+    if (msg.method === 'Network.loadingFailed') {
+      const reqId = String(p.requestId || '')
+      const meta = this.requestMeta.get(reqId)
+      const reason = String(p.errorText || 'Network error')
+      if (reason === 'net::ERR_ABORTED') return
+      this.callbacks.onNetworkError({
+        id: nextId('net'),
+        method: meta?.method || 'GET',
+        status: 'ERR',
+        url: (meta?.url || '').slice(0, 260),
+        reason,
+        timestamp: Date.now()
+      })
+    }
+  }
+}
