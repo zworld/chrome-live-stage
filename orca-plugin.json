@@ -2,8 +2,15 @@
   "manifestVersion": 2,
   "id": "chrome-live-stage",
   "name": "Chrome Live Stage",
-  "version": "0.1.0",
-  "description": "在 Orca 侧边小屏实时直播并双向操控真实 Google Chrome，内置 AI 光标可视化、人工接管开关、Console/Network 监控与跨 Agent MCP 桥接。",
+  "version": "0.2.0",
+  "description": "在 Orca 侧边小屏实时直播并双向操控真实 Google Chrome，内置 @e 交互标注、人机接管交还、操作录制回放、多端视口模拟、Console/Network 监控与 18 工具跨 Agent MCP 桥接。",
+  "author": {
+    "name": "zworld",
+    "url": "https://github.com/zworld"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/zworld/chrome-live-stage",
+  "homepage": "https://github.com/zworld/chrome-live-stage",
   "engines": {
     "orca": ">=1.4.276"
   },
