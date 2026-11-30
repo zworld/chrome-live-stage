@@ -24,12 +24,12 @@
       width: 100vw;
     }
 
-    /* Compact responsive header bars (never clip even at 240px sidebar width) */
+    /* Compact responsive header bars (zero overflow even at 240px width) */
     .header-stack {
       display: flex;
       flex-direction: column;
-      gap: 5px;
-      padding: 6px 8px;
+      gap: 4px;
+      padding: 6px 7px;
       background: var(--orca-card, #17191f);
       border-bottom: 1px solid var(--orca-border, #2a2d36);
       flex-shrink: 0;
@@ -38,7 +38,7 @@
     .row {
       display: flex;
       align-items: center;
-      gap: 4px;
+      gap: 3px;
       min-width: 0;
       flex-wrap: nowrap;
     }
@@ -46,11 +46,11 @@
     .status-pill {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      height: 24px;
+      gap: 4px;
+      height: 23px;
       padding: 0 7px;
       border-radius: 999px;
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 600;
       background: var(--orca-muted, #22252e);
       color: var(--orca-muted-foreground, #9ca3af);
@@ -58,8 +58,8 @@
       flex-shrink: 0;
     }
     .status-dot {
-      width: 7px;
-      height: 7px;
+      width: 6.5px;
+      height: 6.5px;
       border-radius: 50%;
       background: #6b7280;
     }
@@ -70,26 +70,29 @@
     html.dark .status-pill.connected { color: #34d399; }
     .status-pill.connected .status-dot {
       background: #10b981;
-      box-shadow: 0 0 6px rgba(16, 185, 129, 0.75);
+      box-shadow: 0 0 6px rgba(16, 185, 129, 0.8);
     }
     .status-pill.connecting .status-dot {
       background: #3b82f6;
       animation: pulse 1s infinite;
     }
 
-    .spacer { flex: 1; min-width: 4px; }
+    .spacer { flex: 1; min-width: 2px; }
 
-    .tab-select {
-      flex: 1;
-      min-width: 0;
-      height: 24px;
-      padding: 0 5px;
+    .select-sm {
+      height: 23px;
+      padding: 0 4px;
       border-radius: var(--orca-radius, 6px);
       border: 1px solid var(--orca-input, #2e323d);
       background: var(--orca-background, #0f1115);
       color: var(--orca-foreground, #e5e7eb);
-      font-size: 11px;
+      font-size: 10.5px;
       outline: none;
+      flex-shrink: 0;
+    }
+    .tab-select {
+      flex: 1;
+      min-width: 0;
     }
 
     .btn {
@@ -97,31 +100,22 @@
       align-items: center;
       justify-content: center;
       gap: 3px;
-      height: 24px;
-      padding: 0 7px;
+      height: 23px;
+      padding: 0 6px;
       border-radius: var(--orca-radius, 6px);
       border: 1px solid var(--orca-border, #2a2d36);
       background: var(--orca-secondary, #232630);
       color: var(--orca-secondary-foreground, #e5e7eb);
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 500;
       cursor: pointer;
       white-space: nowrap;
       flex-shrink: 0;
       transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
     }
-    .btn:hover:not(:disabled) {
-      background: var(--orca-accent, #2e3340);
-    }
-    .btn:disabled {
-      opacity: 0.42;
-      cursor: not-allowed;
-    }
-    .btn.icon {
-      width: 24px;
-      padding: 0;
-      font-size: 12px;
-    }
+    .btn:hover:not(:disabled) { background: var(--orca-accent, #2e3340); }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn.icon { width: 23px; padding: 0; font-size: 11.5px; }
     .btn.primary {
       background: var(--orca-primary, #111827);
       color: var(--orca-primary-foreground, #ffffff);
@@ -129,11 +123,19 @@
     }
     .btn.primary:hover:not(:disabled) { opacity: 0.9; }
     .btn.active {
-      border-color: var(--orca-ring, #3b82f6);
+      border-color: #3b82f6;
       background: rgba(59, 130, 246, 0.16);
       color: #2563eb;
+      font-weight: 600;
     }
     html.dark .btn.active { color: #60a5fa; }
+    .btn.rec-on {
+      border-color: #ef4444;
+      background: rgba(239, 68, 68, 0.16);
+      color: #ef4444;
+      font-weight: 700;
+      animation: pulse 1.2s infinite;
+    }
     .btn.takeover-on {
       background: rgba(245, 158, 11, 0.18);
       border-color: #f59e0b;
@@ -147,32 +149,27 @@
       color: #059669;
     }
     html.dark .btn.takeover-off { color: #34d399; }
+    .btn.success {
+      background: #10b981;
+      border-color: #059669;
+      color: #ffffff;
+      font-weight: 600;
+    }
 
     .url-input {
       flex: 1;
       min-width: 0;
-      height: 24px;
-      padding: 0 7px;
+      height: 23px;
+      padding: 0 6px;
       border-radius: var(--orca-radius, 6px);
       border: 1px solid var(--orca-input, #2e323d);
       background: var(--orca-background, #0f1115);
       color: var(--orca-foreground, #e5e7eb);
       font-family: var(--orca-font-mono, ui-monospace, monospace);
-      font-size: 11px;
+      font-size: 10.5px;
       outline: none;
     }
     .url-input:focus { border-color: var(--orca-ring, #3b82f6); }
-
-    .preset-select {
-      height: 24px;
-      padding: 0 4px;
-      border-radius: var(--orca-radius, 6px);
-      border: 1px solid var(--orca-input, #2e323d);
-      background: var(--orca-background, #0f1115);
-      color: var(--orca-foreground, #e5e7eb);
-      font-size: 11px;
-      flex-shrink: 0;
-    }
 
     /* Live Small Screen Stage */
     .stage-wrap {
@@ -183,8 +180,8 @@
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: 10px 8px;
-      gap: 8px;
+      padding: 8px;
+      gap: 6px;
       overflow: hidden;
       background: var(--orca-muted, #f3f4f6);
       border: 2px solid transparent;
@@ -193,18 +190,64 @@
     html.dark .stage-wrap { background: #0c0e13; }
     .stage-wrap.ai-busy {
       border-color: #3b82f6;
-      box-shadow: inset 0 0 18px rgba(59, 130, 246, 0.22);
+      box-shadow: inset 0 0 18px rgba(59, 130, 246, 0.24);
     }
     .stage-wrap.paused {
       border-color: #f59e0b;
-      box-shadow: inset 0 0 16px rgba(245, 158, 11, 0.2);
+      box-shadow: inset 0 0 16px rgba(245, 158, 11, 0.22);
     }
+    .stage-wrap.recording {
+      border-color: #ef4444;
+      box-shadow: inset 0 0 14px rgba(239, 68, 68, 0.2);
+    }
+
+    /* Human handoff bar when AI calls chrome_request_human */
+    .handoff-bar {
+      position: absolute;
+      top: 8px;
+      left: 8px;
+      right: 8px;
+      z-index: 30;
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: rgba(245, 158, 11, 0.96);
+      color: #111827;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .handoff-bar.show { display: flex; }
+    .handoff-text { flex: 1; line-height: 1.35; }
+
+    .floating-banner {
+      position: absolute;
+      top: 8px;
+      left: 50%;
+      transform: translateX(-50%);
+      max-width: calc(100% - 16px);
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      z-index: 25;
+      pointer-events: none;
+      display: none;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      backdrop-filter: blur(8px);
+    }
+    .floating-banner.ai { display: inline-flex; background: rgba(37, 99, 235, 0.92); color: #ffffff; }
+    .floating-banner.paused { display: inline-flex; background: rgba(245, 158, 11, 0.94); color: #111827; }
 
     .viewport-box {
       position: relative;
       display: none;
       max-width: 100%;
-      max-height: calc(100% - 26px);
+      max-height: calc(100% - 22px);
       outline: none;
       cursor: default;
       border-radius: 8px;
@@ -224,14 +267,38 @@
       height: auto;
       object-fit: contain;
       pointer-events: none;
+      transition: filter 0.2s ease;
+    }
+    .viewport-box.privacy-blur .viewport-img {
+      filter: blur(12px) brightness(0.92);
+    }
+    .privacy-badge {
+      position: absolute;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+      z-index: 24;
+    }
+    .viewport-box.privacy-blur .privacy-badge { display: flex; }
+    .privacy-pill {
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.85);
+      color: #f8fafc;
+      font-size: 11px;
+      font-weight: 600;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
     }
 
     .stage-caption {
       display: none;
       align-items: center;
+      justify-content: center;
       gap: 6px;
       max-width: 100%;
-      font-size: 10.5px;
+      font-size: 10px;
       color: var(--orca-muted-foreground, #6b7280);
       white-space: nowrap;
       overflow: hidden;
@@ -249,7 +316,45 @@
       pointer-events: none;
     }
 
-    /* AI Overlay */
+    /* Live @eN Element Overlay Layer */
+    .overlay-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 16;
+      display: none;
+    }
+    .overlay-layer.show { display: block; }
+    .el-tag {
+      position: absolute;
+      transform: translate(-50%, -50%);
+      padding: 1px 4px;
+      border-radius: 4px;
+      background: rgba(37, 99, 235, 0.9);
+      color: #ffffff;
+      border: 1px solid rgba(255, 255, 255, 0.85);
+      font-family: var(--orca-font-mono, ui-monospace, monospace);
+      font-size: 9px;
+      font-weight: 700;
+      line-height: 1.2;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+      white-space: nowrap;
+    }
+
+    /* AI Target Bounding Box + Cursor + Ripple */
+    .ai-target-box {
+      position: absolute;
+      pointer-events: none;
+      border: 2px solid #2563eb;
+      background: rgba(59, 130, 246, 0.16);
+      border-radius: 4px;
+      box-shadow: 0 0 12px rgba(59, 130, 246, 0.45);
+      opacity: 0;
+      transition: opacity 0.25s ease;
+      z-index: 17;
+    }
+    .ai-target-box.show { opacity: 1; }
+
     .ai-cursor {
       position: absolute;
       pointer-events: none;
@@ -284,8 +389,8 @@
     .ai-ripple {
       position: absolute;
       pointer-events: none;
-      width: 34px;
-      height: 34px;
+      width: 36px;
+      height: 36px;
       border-radius: 50%;
       border: 2px solid #3b82f6;
       transform: translate(-50%, -50%) scale(0.2);
@@ -303,33 +408,67 @@
       z-index: 18;
     }
 
-    .floating-banner {
+    /* Mission Control Tab Grid */
+    .tab-grid-wrap {
       position: absolute;
-      top: 8px;
-      left: 50%;
-      transform: translateX(-50%);
-      max-width: calc(100% - 16px);
-      padding: 3px 10px;
-      border-radius: 999px;
-      font-size: 10.5px;
-      font-weight: 600;
-      z-index: 25;
-      pointer-events: none;
+      inset: 0;
+      z-index: 26;
       display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px;
+      overflow-y: auto;
+      background: var(--orca-background, #0f1115);
+    }
+    .tab-grid-wrap.show { display: flex; }
+    .tab-grid-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      font-weight: 700;
+    }
+    .tab-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+      gap: 8px;
+    }
+    .tab-card {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 9px 10px;
+      border-radius: 8px;
+      background: var(--orca-card, #17191f);
+      border: 1px solid var(--orca-border, #2a2d36);
+      cursor: pointer;
+      transition: border-color 0.15s ease, transform 0.12s ease;
+    }
+    .tab-card:hover { border-color: #3b82f6; transform: translateY(-1px); }
+    .tab-card.active {
+      border-color: #10b981;
+      box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.35);
+    }
+    .tab-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .tab-card-title {
+      font-size: 11.5px;
+      font-weight: 600;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      backdrop-filter: blur(8px);
     }
-    .floating-banner.ai {
-      display: inline-flex;
-      background: rgba(37, 99, 235, 0.9);
-      color: #ffffff;
-    }
-    .floating-banner.paused {
-      display: inline-flex;
-      background: rgba(245, 158, 11, 0.94);
-      color: #111827;
+    .tab-card-url {
+      font-size: 10px;
+      color: var(--orca-muted-foreground, #6b7280);
+      font-family: var(--orca-font-mono, ui-monospace, monospace);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     /* Onboarding Empty State */
@@ -346,26 +485,10 @@
       gap: 9px;
     }
     .empty-state.hidden { display: none; }
-    .empty-title {
-      font-size: 13px;
-      font-weight: 700;
-      color: var(--orca-card-foreground, #f3f4f6);
-    }
-    .empty-desc {
-      font-size: 11px;
-      line-height: 1.5;
-      color: var(--orca-muted-foreground, #9ca3af);
-    }
-    .empty-actions {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-    .empty-actions .btn {
-      height: 29px;
-      font-size: 11.5px;
-      justify-content: center;
-    }
+    .empty-title { font-size: 13px; font-weight: 700; color: var(--orca-card-foreground, #f3f4f6); }
+    .empty-desc { font-size: 11px; line-height: 1.5; color: var(--orca-muted-foreground, #9ca3af); }
+    .empty-actions { display: flex; flex-direction: column; gap: 6px; }
+    .empty-actions .btn { height: 29px; font-size: 11.5px; justify-content: center; }
     .empty-hint {
       font-size: 10.5px;
       line-height: 1.45;
@@ -395,7 +518,7 @@
 
     /* Bottom Drawer */
     .drawer {
-      height: 186px;
+      height: 192px;
       display: flex;
       flex-direction: column;
       background: var(--orca-card, #17191f);
@@ -407,7 +530,7 @@
       display: flex;
       align-items: center;
       gap: 2px;
-      padding: 0 6px;
+      padding: 0 5px;
       height: 30px;
       border-bottom: 1px solid var(--orca-border, #2a2d36);
       flex-shrink: 0;
@@ -445,7 +568,9 @@
       color: #ef4444;
       display: none;
     }
+    .badge.info { background: rgba(59, 130, 246, 0.18); color: #3b82f6; }
     .badge.show { display: inline-block; }
+
     .drawer-body {
       flex: 1;
       overflow-y: auto;
@@ -484,17 +609,17 @@
     .log-text { flex: 1; word-break: break-word; }
     .muted-empty {
       color: var(--orca-muted-foreground, #6b7280);
-      padding: 16px 6px;
+      padding: 14px 6px;
       text-align: center;
       font-size: 11px;
       line-height: 1.5;
     }
 
-    .mcp-card { display: flex; flex-direction: column; gap: 7px; }
+    .mcp-card { display: flex; flex-direction: column; gap: 6px; }
     .mcp-row {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       padding: 5px 7px;
       border-radius: 6px;
       background: var(--orca-background, #0f1115);
@@ -503,6 +628,25 @@
       font-size: 10.5px;
     }
     .mcp-row span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .toolbar-inline { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+
+    .toast {
+      position: fixed;
+      bottom: 38px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.92);
+      color: #f8fafc;
+      font-size: 11px;
+      font-weight: 500;
+      z-index: 50;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+    }
+    .toast.show { opacity: 1; }
 
     @keyframes pulse {
       0%, 100% { opacity: 1; }
@@ -517,63 +661,89 @@
 <body>
   <div class="app">
     <div class="header-stack">
-      <!-- Row 1: Connection Status + Human Takeover + Quick Tools -->
+      <!-- Row 1: Connection Status + Human Takeover + Superpowers -->
       <div class="row">
         <div id="statusPill" class="status-pill">
           <span class="status-dot"></span>
           <span id="statusText">未连接</span>
         </div>
         <div class="spacer"></div>
-        <button id="btnTakeover" class="btn takeover-off" title="快捷键 Cmd+Alt+P：随时暂停 AI，改为手动在小屏操作">
-          🤖 AI可控
-        </button>
-        <button id="btnInspect" class="btn icon" title="点击小屏检查元素选择器" disabled>🎯</button>
-        <button id="btnShot" class="btn icon" title="保存高清 PNG 截图" disabled>📸</button>
-        <button id="btnConn" class="btn icon" title="连接 / 断开 Chrome">🔌</button>
+        <button id="btnTakeover" class="btn takeover-off" title="快捷键 Cmd+Alt+P：随时暂停 AI，改为手动在小屏操作">🤖 AI可控</button>
+        <button id="btnOverlay" class="btn" title="在画面上叠加 @e1/@e2 交互元素标注" disabled>@e</button>
+        <button id="btnGrid" class="btn icon" title="多标签页网格视图" disabled>⊞</button>
+        <button id="btnRecord" class="btn icon" title="录制你在小屏中的操作流程" disabled>⏺</button>
+        <button id="btnPrivacy" class="btn icon" title="隐私模糊遮罩（投屏/录屏时隐藏敏感画面）">🔒</button>
       </div>
 
-      <!-- Row 2: Tab switcher -->
+      <!-- Row 2: Tab switcher + Device + Stream Preset -->
       <div class="row">
-        <select id="tabSelect" class="tab-select" title="切换真实 Chrome 标签页" disabled>
+        <select id="tabSelect" class="select-sm tab-select" title="切换真实 Chrome 标签页" disabled>
           <option value="">暂无标签页</option>
         </select>
         <button id="btnNewTab" class="btn icon" title="新建标签页" disabled>+</button>
         <button id="btnCloseTab" class="btn icon" title="关闭当前标签页" disabled>×</button>
-        <select id="presetSelect" class="preset-select" title="小屏画面预设">
+        <select id="deviceSelect" class="select-sm" title="视口设备模拟（桌面/平板/手机）" disabled>
+          <option value="auto" selected>自适</option>
+          <option value="desktop">桌面</option>
+          <option value="tablet">平板</option>
+          <option value="mobile">手机</option>
+        </select>
+        <select id="presetSelect" class="select-sm" title="小屏画质预设">
           <option value="lite">省流</option>
           <option value="balanced" selected>均衡</option>
           <option value="sharp">高清</option>
         </select>
       </div>
 
-      <!-- Row 3: Navigation & Address Bar -->
+      <!-- Row 3: Navigation + Address + Inspect/Shot/Connect -->
       <div class="row">
         <button id="btnBack" class="btn icon" title="后退" disabled>←</button>
         <button id="btnForward" class="btn icon" title="前进" disabled>→</button>
         <button id="btnReload" class="btn icon" title="刷新" disabled>↻</button>
         <input id="urlInput" class="url-input" placeholder="输入网址按 Enter..." disabled />
+        <button id="btnInspect" class="btn icon" title="点击小屏检查元素选择器" disabled>🎯</button>
+        <button id="btnShot" class="btn icon" title="保存高清 PNG 截图" disabled>📸</button>
+        <button id="btnConn" class="btn icon" title="连接 / 断开 Chrome">🔌</button>
       </div>
     </div>
 
     <div id="stageWrap" class="stage-wrap">
+      <div id="handoffBar" class="handoff-bar">
+        <div id="handoffText" class="handoff-text">✋ AI 请求协助</div>
+        <button id="btnResumeAi" class="btn success">✅ 交还给 AI</button>
+      </div>
       <div id="floatingBanner" class="floating-banner"></div>
 
       <div id="viewportBox" class="viewport-box" tabindex="0">
         <img id="viewportImg" class="viewport-img" alt="Chrome Live Screencast" />
+        <div id="overlayLayer" class="overlay-layer"></div>
+        <div id="aiTargetBox" class="ai-target-box"></div>
         <div id="inspectBox" class="inspect-box"></div>
         <div id="aiRipple" class="ai-ripple"></div>
         <div id="aiCursor" class="ai-cursor">
           <div class="ai-cursor-dot"></div>
           <div id="aiCursorLabel" class="ai-cursor-label">AI</div>
         </div>
+        <div class="privacy-badge"><span class="privacy-pill">🔒 隐私模糊已开启（点右上角 🔒 恢复）</span></div>
         <input id="imeSink" class="ime-sink" autocomplete="off" />
       </div>
       <div id="stageCaption" class="stage-caption">直接点击、滚轮或打字即可实时操控 Chrome</div>
 
+      <div id="tabGridWrap" class="tab-grid-wrap">
+        <div class="tab-grid-head">
+          <span id="tabGridTitle">真实 Chrome 标签页</span>
+          <div class="row">
+            <button id="btnGridNew" class="btn primary">+ 新建标签</button>
+            <button id="btnGridClose" class="btn">返回小屏</button>
+          </div>
+        </div>
+        <div id="tabGrid" class="tab-grid"></div>
+      </div>
+
       <div id="emptyState" class="empty-state">
         <div class="empty-title">Chrome Live Stage · 真实浏览器小屏</div>
         <div class="empty-desc">
-          在 Orca 侧边小屏实时观看并双向操控 Google Chrome：既能实时看到所有 Agent 操作轨迹，也能一键暂停自己完成登录或验证。
+          在 Orca 侧边小屏实时观看并双向操控 Google Chrome：支持 @e 标注、移动端模拟、人机接管交还、操作录制回放与全 Agent MCP 控制。
         </div>
         <div id="errorBanner" class="error-banner"></div>
         <div class="empty-actions">
@@ -591,14 +761,17 @@
         <button class="dtab active" data-tab="actions">动作</button>
         <button class="dtab" data-tab="console">Console <span id="consoleBadge" class="badge">0</span></button>
         <button class="dtab" data-tab="network">Network <span id="networkBadge" class="badge">0</span></button>
+        <button class="dtab" data-tab="record">录制 <span id="recordBadge" class="badge info">0</span></button>
         <button class="dtab" data-tab="mcp">MCP</button>
         <div class="spacer"></div>
+        <button id="btnCopyBug" class="btn" style="height:20px;padding:0 5px;font-size:10px;" title="复制页面 URL、Console 报错与 Network 失败请求给 AI 排障">📋 排障包</button>
         <button id="btnClear" class="btn" style="height:20px;padding:0 5px;font-size:10px;">清空</button>
         <button id="btnCollapse" class="btn icon" style="height:20px;width:20px;" title="折叠/展开">▾</button>
       </div>
       <div id="drawerBody" class="drawer-body"></div>
     </div>
   </div>
+  <div id="toast" class="toast"></div>
 
   <script type="module" src="./panel.ts"></script>
 </body>

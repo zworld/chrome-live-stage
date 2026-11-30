@@ -1,14 +1,17 @@
-# Chrome Live Stage (Orca Plugin)
+# Chrome Live Stage (Orca Plugin v0.2)
 
-在 Orca 侧边小屏实时直播并双向操控真实 Google Chrome，支持全 Agent 共用的内置 MCP 控制桥。
+在 Orca 侧边小屏实时直播并双向操控真实 Google Chrome，集成 **18 工具全 Agent MCP 桥接**、**`@eN` 实时元素标注**、**人机接管交还 (`chrome_request_human`)**、**操作录制/回放/Playwright 导出**、**多端视口模拟**、**标签页网格视图**与**隐私模糊遮罩**。
 
-## 核心能力（对标并超越 Codex 浏览器体验）
+## 为什么体验超越 Codex
 
-- **侧边内嵌实时小屏**：通过 Chrome DevTools Protocol (`Page.startScreencast`) 零扩展直连真实 Chrome，支持省流 / 均衡 / 高清三档画质。
-- **双向实时操控 + 人工接管开关 (`Cmd+Alt+P`)**：在小屏里直接点击、滚动、中英文输入、切换标签页；遇到登录或验证码一键暂停 AI，完成后一键恢复。
-- **AI 动作可视化**：Agent 点击、输入、滚动、导航时，小屏实时播放 AI 蓝色光标、点击波纹、浮动操作提示与底部时间线。
-- **内置 Streamable HTTP MCP 桥接 (`http://127.0.0.1:19222/mcp`)**：通过 `contributes.mcpServers` 自动向 Orca 里的所有 Agent（Antigravity / Codex / Claude / Cursor 等）暴露 14 个 Chrome 操控与诊断工具。
-- **开发者调试抽屉**：实时汇聚浏览器 Console 报错、Network 4xx/5xx 失败请求、元素选择器检查与高清 PNG 截图保存。
-- **零扩展连接方式**：
-  1. 一键启动带持久化登录态的 Chrome（默认 `~/.orca-chrome-stage-profile`）；
-  2. 或在已有 Chrome 打开 `chrome://inspect/#remote-debugging` 勾选开启远程调试，免重启自动探测 `DevToolsActivePort` 直连。
+| 能力 | Codex | Chrome Live Stage (Orca) |
+| --- | --- | --- |
+| 侧边实时小屏 | 悬浮 PiP 小窗易被遮挡 | **内嵌 Orca 侧边栏**，同屏不挡代码，实时显示分辨率与 FPS |
+| 双向操控 + 人机接管 | 接管需切回 Chrome | **小屏内直接点/滚/打中文**；AI 遇到登录/验证码可调用 `chrome_request_human` 弹出横幅与桌面通知，你操作完点 **「✅ 交还给 AI」** 无缝续跑 |
+| AI 操作可视化 | 无目标高亮 | **目标元素蓝色高亮框 + AI 光标轨迹 + 点击波纹 + 毫秒级动作时间线** |
+| `@eN` 实时元素标注 | 无 | 一键在画面叠加 `@e1/@e2…` 编号，直接告诉 Agent「点 @e5」零歧义 |
+| 移动端响应式调试 | 需开 DevTools | 一键切换 **自适应 / 桌面 / 平板 / 手机 (390×844 触控)** |
+| 操作录制 & 回放 | 无 | 小屏内一键录制流程、持久化保存、一键回放或导出 **Playwright 脚本** |
+| 多标签页管理 | 下拉/切窗 | 内置 **⊞ 标签页网格视图（Mission Control）** 一眼切换/关闭/新建 |
+| 全栈排障神器 | 无 | Console + Network (含耗时) 实时捕获，**📋 一键复制 AI 排障诊断包** |
+| 跨 Agent 通用 | 仅 Codex | 内置 `http://127.0.0.1:19222/mcp`（18 工具，含 PNG 视觉截屏），Orca 内所有 Agent 共用 |

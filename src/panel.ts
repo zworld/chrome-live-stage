@@ -3,9 +3,13 @@ import type {
   AiCursorPayload,
   ChromeTabInfo,
   ConsoleLogEntry,
+  DevicePreset,
   FramePayload,
   InspectResult,
   NetworkErrorEntry,
+  RecordedStep,
+  SavedMacro,
+  SnapshotElement,
   StageState,
   StreamPreset
 } from './protocol'
@@ -22,24 +26,39 @@ const tabSelect = $<HTMLSelectElement>('tabSelect')
 const btnNewTab = $<HTMLButtonElement>('btnNewTab')
 const btnCloseTab = $<HTMLButtonElement>('btnCloseTab')
 const btnTakeover = $<HTMLButtonElement>('btnTakeover')
+const btnOverlay = $<HTMLButtonElement>('btnOverlay')
+const btnGrid = $<HTMLButtonElement>('btnGrid')
+const btnRecord = $<HTMLButtonElement>('btnRecord')
+const btnPrivacy = $<HTMLButtonElement>('btnPrivacy')
+const deviceSelect = $<HTMLSelectElement>('deviceSelect')
+const presetSelect = $<HTMLSelectElement>('presetSelect')
 const btnBack = $<HTMLButtonElement>('btnBack')
 const btnForward = $<HTMLButtonElement>('btnForward')
 const btnReload = $<HTMLButtonElement>('btnReload')
 const urlInput = $<HTMLInputElement>('urlInput')
-const presetSelect = $<HTMLSelectElement>('presetSelect')
 const btnInspect = $<HTMLButtonElement>('btnInspect')
 const btnShot = $<HTMLButtonElement>('btnShot')
 const btnConn = $<HTMLButtonElement>('btnConn')
 const stageWrap = $<HTMLDivElement>('stageWrap')
+const handoffBar = $<HTMLDivElement>('handoffBar')
+const handoffText = $<HTMLDivElement>('handoffText')
+const btnResumeAi = $<HTMLButtonElement>('btnResumeAi')
 const floatingBanner = $<HTMLDivElement>('floatingBanner')
 const viewportBox = $<HTMLDivElement>('viewportBox')
 const viewportImg = $<HTMLImageElement>('viewportImg')
 const stageCaption = $<HTMLDivElement>('stageCaption')
+const overlayLayer = $<HTMLDivElement>('overlayLayer')
+const aiTargetBox = $<HTMLDivElement>('aiTargetBox')
 const inspectBox = $<HTMLDivElement>('inspectBox')
 const aiCursor = $<HTMLDivElement>('aiCursor')
 const aiCursorLabel = $<HTMLDivElement>('aiCursorLabel')
 const aiRipple = $<HTMLDivElement>('aiRipple')
 const imeSink = $<HTMLInputElement>('imeSink')
+const tabGridWrap = $<HTMLDivElement>('tabGridWrap')
+const tabGridTitle = $<HTMLSpanElement>('tabGridTitle')
+const tabGrid = $<HTMLDivElement>('tabGrid')
+const btnGridNew = $<HTMLButtonElement>('btnGridNew')
+const btnGridClose = $<HTMLButtonElement>('btnGridClose')
 const emptyState = $<HTMLDivElement>('emptyState')
 const errorBanner = $<HTMLDivElement>('errorBanner')
 const btnLaunchChrome = $<HTMLButtonElement>('btnLaunchChrome')
@@ -48,20 +67,36 @@ const drawer = $<HTMLDivElement>('drawer')
 const drawerBody = $<HTMLDivElement>('drawerBody')
 const consoleBadge = $<HTMLSpanElement>('consoleBadge')
 const networkBadge = $<HTMLSpanElement>('networkBadge')
+const recordBadge = $<HTMLSpanElement>('recordBadge')
+const btnCopyBug = $<HTMLButtonElement>('btnCopyBug')
 const btnClear = $<HTMLButtonElement>('btnClear')
 const btnCollapse = $<HTMLButtonElement>('btnCollapse')
+const toastEl = $<HTMLDivElement>('toast')
 
 let currentState: StageState | null = null
 let tabs: ChromeTabInfo[] = []
 let actions: ActionLogEntry[] = []
 let consoleLogs: ConsoleLogEntry[] = []
 let networkErrors: NetworkErrorEntry[] = []
-let activeDrawerTab: 'actions' | 'console' | 'network' | 'mcp' = 'actions'
+let overlayElements: SnapshotElement[] = []
+let recordedSteps: RecordedStep[] = []
+let savedMacros: SavedMacro[] = []
+let activeDrawerTab: 'actions' | 'console' | 'network' | 'record' | 'mcp' = 'actions'
 let inspectMode = false
+let privacyBlur = false
+let gridOpen = false
 let lastInspect: InspectResult | null = null
 let cursorHideTimer: ReturnType<typeof setTimeout> | null = null
+let toastTimer: ReturnType<typeof setTimeout> | null = null
 let lastMoveSentAt = 0
 let composing = false
+
+function showToast(msg: string): void {
+  toastEl.textContent = msg
+  toastEl.classList.add('show')
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2000)
+}
 
 function formatTime(ts: number): string {
   const d = new Date(ts)
@@ -80,16 +115,23 @@ function escapeHtml(raw: string): string {
 function renderState(s: StageState): void {
   currentState = s
   statusPill.className = `status-pill ${s.connected ? 'connected' : s.connecting ? 'connecting' : ''}`
+  const compact = window.innerWidth < 310
   statusText.textContent = s.connecting
     ? '连接中…'
     : s.connected
-      ? `Chrome :${s.cdpPort}`
+      ? compact
+        ? `:${s.cdpPort}`
+        : `Chrome :${s.cdpPort}`
       : '未连接'
 
   const enabled = s.connected && Boolean(s.activeTabId)
   tabSelect.disabled = !s.connected
   btnNewTab.disabled = !s.connected
   btnCloseTab.disabled = !enabled
+  btnOverlay.disabled = !enabled
+  btnGrid.disabled = !s.connected
+  btnRecord.disabled = !enabled
+  deviceSelect.disabled = !enabled
   btnBack.disabled = !enabled
   btnForward.disabled = !enabled
   btnReload.disabled = !enabled
@@ -97,9 +139,25 @@ function renderState(s: StageState): void {
   btnInspect.disabled = !enabled
   btnShot.disabled = !enabled
   presetSelect.value = s.streamPreset
+  deviceSelect.value = s.devicePreset
+
+  btnOverlay.classList.toggle('active', s.overlayEnabled)
+  overlayLayer.classList.toggle('show', s.overlayEnabled)
+  btnRecord.classList.toggle('rec-on', s.recording)
+  stageWrap.classList.toggle('recording', s.recording && !s.aiPaused)
 
   if (document.activeElement !== urlInput) {
     urlInput.value = s.activeUrl || ''
+  }
+
+  // Human handoff request banner
+  if (s.humanRequestReason) {
+    handoffText.textContent = `✋ AI 请求协助：${s.humanRequestReason}`
+    handoffBar.classList.add('show')
+    floatingBanner.className = 'floating-banner'
+    floatingBanner.textContent = ''
+  } else {
+    handoffBar.classList.remove('show')
   }
 
   if (s.aiPaused) {
@@ -107,8 +165,10 @@ function renderState(s: StageState): void {
     btnTakeover.textContent = '✋ 接管中'
     stageWrap.classList.add('paused')
     stageWrap.classList.remove('ai-busy')
-    floatingBanner.className = 'floating-banner paused'
-    floatingBanner.textContent = '✋ 人工接管中 — AI 已暂停'
+    if (!s.humanRequestReason) {
+      floatingBanner.className = 'floating-banner paused'
+      floatingBanner.textContent = '✋ 人工接管中 — AI 已暂停'
+    }
   } else if (s.aiBusy) {
     btnTakeover.className = 'btn takeover-off'
     btnTakeover.textContent = '🤖 操作中'
@@ -128,11 +188,22 @@ function renderState(s: StageState): void {
     emptyState.classList.add('hidden')
     viewportBox.classList.add('visible')
     stageCaption.classList.add('visible')
-    stageCaption.textContent = `${s.viewportWidth}×${s.viewportHeight} · 直接点击/滚轮/打字操控真实 Chrome`
+    const devLabel =
+      s.devicePreset === 'mobile'
+        ? '📱 手机'
+        : s.devicePreset === 'tablet'
+          ? '📟 平板'
+          : s.devicePreset === 'desktop'
+            ? '💻 桌面'
+            : '自适应'
+    const fpsPart = s.fps > 0 ? ` · ${s.fps}fps` : ''
+    stageCaption.textContent = `${s.viewportWidth}×${s.viewportHeight}${fpsPart} · ${devLabel} · 点击/滚轮/中文输入直控 Chrome`
   } else {
     emptyState.classList.remove('hidden')
     viewportBox.classList.remove('visible')
     stageCaption.classList.remove('visible')
+    tabGridWrap.classList.remove('show')
+    gridOpen = false
     if (s.lastError) {
       errorBanner.textContent = s.lastError
       errorBanner.classList.add('show')
@@ -145,8 +216,10 @@ function renderState(s: StageState): void {
   consoleBadge.classList.toggle('show', s.consoleErrorCount > 0)
   networkBadge.textContent = String(s.networkErrorCount)
   networkBadge.classList.toggle('show', s.networkErrorCount > 0)
+  recordBadge.textContent = String(s.recordedCount)
+  recordBadge.classList.toggle('show', s.recordedCount > 0)
 
-  if (activeDrawerTab === 'mcp') renderDrawer()
+  if (activeDrawerTab === 'mcp' || activeDrawerTab === 'record') renderDrawer()
 }
 
 function renderTabs(list: ChromeTabInfo[], activeId: string | null): void {
@@ -157,21 +230,61 @@ function renderTabs(list: ChromeTabInfo[], activeId: string | null): void {
     opt.value = ''
     opt.textContent = '暂无标签页'
     tabSelect.appendChild(opt)
-    return
-  }
-  for (const t of list) {
-    const opt = document.createElement('option')
-    opt.value = t.id
-    let host = ''
-    try {
-      host = new URL(t.url).hostname
-    } catch {
-      host = ''
+  } else {
+    for (const t of list) {
+      const opt = document.createElement('option')
+      opt.value = t.id
+      let host = ''
+      try {
+        host = new URL(t.url).hostname
+      } catch {
+        host = ''
+      }
+      const label = t.title && t.title !== t.url ? t.title : host || t.url
+      opt.textContent = host ? `${label.slice(0, 30)} (${host})` : label.slice(0, 40)
+      if (t.id === activeId) opt.selected = true
+      tabSelect.appendChild(opt)
     }
-    const label = t.title && t.title !== t.url ? t.title : host || t.url
-    opt.textContent = host ? `${label.slice(0, 32)} (${host})` : label.slice(0, 42)
-    if (t.id === activeId) opt.selected = true
-    tabSelect.appendChild(opt)
+  }
+  if (gridOpen) renderTabGrid()
+}
+
+function renderTabGrid(): void {
+  tabGridTitle.textContent = `真实 Chrome 标签页 (${tabs.length})`
+  tabGrid.innerHTML = ''
+  for (const t of tabs) {
+    const card = document.createElement('div')
+    card.className = `tab-card ${t.id === currentState?.activeTabId ? 'active' : ''}`
+    let host = t.url
+    try {
+      host = new URL(t.url).hostname || t.url
+    } catch {
+      host = t.url
+    }
+    card.innerHTML =
+      `<div class="tab-card-top">` +
+      `<span class="tab-card-title">${escapeHtml(t.title || host)}</span>` +
+      `<button class="btn icon" data-close="${escapeHtml(t.id)}" style="height:18px;width:18px;font-size:10px;">×</button>` +
+      `</div>` +
+      `<div class="tab-card-url">${escapeHtml(host)}</div>`
+    card.onclick = async (ev) => {
+      const target = ev.target as HTMLElement
+      const closeId = target.getAttribute('data-close')
+      if (closeId) {
+        ev.stopPropagation()
+        const res = await orca.plugin.request('stage.closeTab', { tabId: closeId })
+        renderState(res.state)
+        renderTabs(res.tabs, res.state.activeTabId)
+        renderTabGrid()
+        return
+      }
+      const res = await orca.plugin.request('stage.attachTab', { tabId: t.id })
+      gridOpen = false
+      tabGridWrap.classList.remove('show')
+      btnGrid.classList.remove('active')
+      renderState(res.state)
+    }
+    tabGrid.appendChild(card)
   }
 }
 
@@ -179,18 +292,57 @@ function renderFrame(frame: FramePayload): void {
   viewportImg.src = `data:image/jpeg;base64,${frame.data}`
   viewportBox.classList.add('visible')
   emptyState.classList.add('hidden')
+  if (currentState) {
+    currentState.fps = frame.fps
+    currentState.viewportWidth = frame.width
+    currentState.viewportHeight = frame.height
+  }
+  if (currentState?.overlayEnabled && overlayElements.length > 0) {
+    renderOverlayElements()
+  }
+}
+
+function renderOverlayElements(): void {
+  if (!currentState?.overlayEnabled) {
+    overlayLayer.innerHTML = ''
+    return
+  }
+  const rect = viewportImg.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
+  const vw = Math.max(1, currentState.viewportWidth)
+  const vh = Math.max(1, currentState.viewportHeight)
+  overlayLayer.innerHTML = overlayElements
+    .slice(0, 32)
+    .map((el) => {
+      const left = Math.round((el.x / vw) * rect.width)
+      const top = Math.round((el.y / vh) * rect.height)
+      return `<div class="el-tag" style="left:${left}px;top:${top}px" title="${escapeHtml(el.name)}">${escapeHtml(el.ref)}</div>`
+    })
+    .join('')
 }
 
 function renderAiCursor(payload: AiCursorPayload): void {
   const rect = viewportImg.getBoundingClientRect()
   if (rect.width === 0 || rect.height === 0 || payload.width <= 0 || payload.height <= 0) return
 
-  const px = (payload.x / payload.width) * rect.width
-  const py = (payload.y / payload.height) * rect.height
+  const scaleX = rect.width / payload.width
+  const scaleY = rect.height / payload.height
+  const px = payload.x * scaleX
+  const py = payload.y * scaleY
   aiCursor.style.left = `${px}px`
   aiCursor.style.top = `${py}px`
   aiCursorLabel.textContent = `🤖 ${payload.label}`
   aiCursor.classList.add('show')
+
+  if (payload.box && payload.box.width > 0 && payload.box.height > 0) {
+    aiTargetBox.style.left = `${payload.box.x * scaleX}px`
+    aiTargetBox.style.top = `${payload.box.y * scaleY}px`
+    aiTargetBox.style.width = `${payload.box.width * scaleX}px`
+    aiTargetBox.style.height = `${payload.box.height * scaleY}px`
+    aiTargetBox.classList.add('show')
+  } else {
+    aiTargetBox.classList.remove('show')
+  }
 
   if (payload.kind === 'click' || payload.kind === 'type') {
     aiRipple.style.left = `${px}px`
@@ -203,7 +355,8 @@ function renderAiCursor(payload: AiCursorPayload): void {
   if (cursorHideTimer) clearTimeout(cursorHideTimer)
   cursorHideTimer = setTimeout(() => {
     aiCursor.classList.remove('show')
-  }, 2400)
+    aiTargetBox.classList.remove('show')
+  }, 2600)
 }
 
 function renderDrawer(): void {
@@ -254,41 +407,156 @@ function renderDrawer(): void {
           `<div class="log-row">` +
           `<span class="log-time">${formatTime(n.timestamp)}</span>` +
           `<span class="tag error">${escapeHtml(String(n.status))}</span>` +
-          `<span class="log-text"><strong>${escapeHtml(n.method)}</strong> ${escapeHtml(n.url)} — ${escapeHtml(n.reason)}</span>` +
+          `<span class="log-text"><strong>${escapeHtml(n.method)}</strong> ${escapeHtml(n.url)} — ${escapeHtml(n.reason)}${typeof n.durationMs === 'number' ? ` (${n.durationMs}ms)` : ''}</span>` +
           `</div>`
       )
       .join('')
     return
   }
 
-  // mcp + element inspector tab
+  if (activeDrawerTab === 'record') {
+    const recControls =
+      `<div class="mcp-card">` +
+      `<div class="toolbar-inline">` +
+      `<button id="btnRecStartStop" class="btn ${currentState?.recording ? 'rec-on' : 'primary'}">${currentState?.recording ? '⏹ 停止录制' : '⏺ 开始录制'}</button>` +
+      `<button id="btnRecReplay" class="btn" ${recordedSteps.length > 0 ? '' : 'disabled'}>▶ 回放 (${recordedSteps.length})</button>` +
+      `<button id="btnRecExport" class="btn" ${recordedSteps.length > 0 ? '' : 'disabled'}>导出 Playwright</button>` +
+      `<button id="btnRecSave" class="btn" ${recordedSteps.length > 0 ? '' : 'disabled'}>💾 保存</button>` +
+      `</div>`
+
+    const stepsHtml =
+      recordedSteps.length > 0
+        ? recordedSteps
+            .slice(-10)
+            .map(
+              (st, idx) =>
+                `<div class="log-row"><span class="tag user">#${idx + 1}</span><span class="log-text"><strong>${st.kind}</strong> ${escapeHtml(st.url || st.selector || st.text || st.key || (typeof st.deltaY === 'number' ? `dy=${st.deltaY}` : `(${st.x},${st.y})`))}</span></div>`
+            )
+            .join('')
+        : '<div class="muted-empty" style="padding:8px 4px;">点击「开始录制」后，你在小屏中的每次点击、输入、导航都会自动记录，可一键回放或导出 Playwright 脚本。</div>'
+
+    const macrosHtml =
+      savedMacros.length > 0
+        ? `<div style="font-size:10.5px;font-weight:600;margin-top:4px;">已保存流程 (${savedMacros.length})</div>` +
+          savedMacros
+            .map(
+              (m) =>
+                `<div class="mcp-row"><span>${escapeHtml(m.name)} (${m.steps.length}步)</span>` +
+                `<button class="btn" data-play-macro="${escapeHtml(m.id)}" style="height:20px;">▶</button>` +
+                `<button class="btn" data-exp-macro="${escapeHtml(m.id)}" style="height:20px;">导出</button>` +
+                `<button class="btn" data-del-macro="${escapeHtml(m.id)}" style="height:20px;">删</button></div>`
+            )
+            .join('')
+        : ''
+
+    drawerBody.innerHTML = `${recControls}${stepsHtml}${macrosHtml}</div>`
+
+    const btnRecStartStop = document.getElementById('btnRecStartStop')
+    if (btnRecStartStop) {
+      btnRecStartStop.onclick = async () => {
+        const res = await orca.plugin.request('stage.recordToggle', {})
+        recordedSteps = res.steps
+        renderState(res.state)
+        renderDrawer()
+      }
+    }
+    const btnRecReplay = document.getElementById('btnRecReplay')
+    if (btnRecReplay) {
+      btnRecReplay.onclick = async () => {
+        showToast('正在回放录制步骤…')
+        const res = await orca.plugin.request('stage.recordReplay', {})
+        showToast(`已回放 ${res.replayedSteps} 步`)
+      }
+    }
+    const btnRecExport = document.getElementById('btnRecExport')
+    if (btnRecExport) {
+      btnRecExport.onclick = async () => {
+        const res = await orca.plugin.request('stage.recordExport', { format: 'playwright' })
+        if (orca.files) {
+          await orca.files.saveAs({ suggestedName: res.filename, mimeType: 'text/javascript', data: res.content })
+        } else {
+          await navigator.clipboard?.writeText(res.content)
+        }
+        showToast('已导出 Playwright 脚本')
+      }
+    }
+    const btnRecSave = document.getElementById('btnRecSave')
+    if (btnRecSave) {
+      btnRecSave.onclick = async () => {
+        const name = currentState?.activeTitle?.slice(0, 20) || `流程 ${savedMacros.length + 1}`
+        const res = await orca.plugin.request('stage.recordSave', { name })
+        savedMacros = res.macros
+        showToast(`已保存「${name}」`)
+        renderDrawer()
+      }
+    }
+    drawerBody.querySelectorAll<HTMLButtonElement>('[data-play-macro]').forEach((b) => {
+      b.onclick = async () => {
+        const id = b.dataset.playMacro
+        showToast('开始回放…')
+        const res = await orca.plugin.request('stage.recordReplay', { id })
+        showToast(`回放完成 (${res.replayedSteps}步)`)
+      }
+    })
+    drawerBody.querySelectorAll<HTMLButtonElement>('[data-exp-macro]').forEach((b) => {
+      b.onclick = async () => {
+        const id = b.dataset.expMacro
+        const res = await orca.plugin.request('stage.recordExport', { id, format: 'playwright' })
+        if (orca.files) {
+          await orca.files.saveAs({ suggestedName: res.filename, mimeType: 'text/javascript', data: res.content })
+        }
+        showToast('已导出 Playwright 脚本')
+      }
+    })
+    drawerBody.querySelectorAll<HTMLButtonElement>('[data-del-macro]').forEach((b) => {
+      b.onclick = async () => {
+        const id = b.dataset.delMacro
+        if (!id) return
+        const res = await orca.plugin.request('stage.recordDelete', { id })
+        savedMacros = res.macros
+        renderDrawer()
+      }
+    })
+    return
+  }
+
+  // MCP + Inspector tab
   const mcpUrl = currentState?.mcpUrl || 'http://127.0.0.1:19222/mcp'
-  const mcpState = currentState?.mcpListening ? '运行中 (已向 Orca 所有 Agent 暴露)' : '未监听'
+  const mcpState = currentState?.mcpListening ? '运行中 · 18 工具' : '未监听'
   const inspectHtml = lastInspect
-    ? `<div class="mcp-row"><span>${escapeHtml(lastInspect.selector)}</span><button id="btnCopySel" class="btn" style="height:22px;">复制选择器</button></div>` +
-      `<div style="color:var(--orca-muted-foreground);font-size:10.5px;">文本：${escapeHtml(lastInspect.text || '(无)')} · 尺寸：${lastInspect.rect.width}×${lastInspect.rect.height}</div>`
-    : `<div style="color:var(--orca-muted-foreground);font-size:10.5px;">点工具栏 🎯 后，再点小屏任意位置即可查看元素选择器与坐标。</div>`
+    ? `<div class="mcp-row"><span>${escapeHtml(lastInspect.selector)}</span><button id="btnCopySel" class="btn" style="height:20px;">复制</button></div>` +
+      `<div style="color:var(--orca-muted-foreground);font-size:10px;">文本：${escapeHtml(lastInspect.text || '(无)')} · ${lastInspect.rect.width}×${lastInspect.rect.height}</div>`
+    : `<div style="color:var(--orca-muted-foreground);font-size:10px;">点工具栏 🎯 后，再点小屏任意位置即可检查元素选择器；点 @e 可实时叠加交互元素编号。</div>`
 
   drawerBody.innerHTML =
     `<div class="mcp-card">` +
-    `<div class="mcp-row"><span>MCP: ${escapeHtml(mcpUrl)} (${mcpState})</span><button id="btnCopyMcp" class="btn" style="height:22px;">复制地址</button></div>` +
-    `<div style="display:flex;gap:6px;"><button id="btnScanDemo" class="btn" style="height:24px;" ${currentState?.connected ? '' : 'disabled'}>🔍 测试 AI 扫描当前页</button></div>` +
+    `<div class="mcp-row"><span>MCP: ${escapeHtml(mcpUrl)} (${mcpState})</span><button id="btnCopyMcp" class="btn" style="height:20px;">复制</button></div>` +
+    `<div class="toolbar-inline"><button id="btnScanDemo" class="btn" ${currentState?.connected ? '' : 'disabled'}>🔍 扫描当前页元素</button></div>` +
     inspectHtml +
     `</div>`
 
   const btnCopyMcp = document.getElementById('btnCopyMcp')
   if (btnCopyMcp) {
-    btnCopyMcp.onclick = () => void navigator.clipboard?.writeText(mcpUrl)
+    btnCopyMcp.onclick = () => {
+      void navigator.clipboard?.writeText(mcpUrl)
+      showToast('已复制 MCP 地址')
+    }
   }
   const btnCopySel = document.getElementById('btnCopySel')
   if (btnCopySel && lastInspect) {
     const sel = lastInspect.selector
-    btnCopySel.onclick = () => void navigator.clipboard?.writeText(sel)
+    btnCopySel.onclick = () => {
+      void navigator.clipboard?.writeText(sel)
+      showToast('已复制 CSS 选择器')
+    }
   }
   const btnScanDemo = document.getElementById('btnScanDemo')
   if (btnScanDemo) {
     btnScanDemo.onclick = async () => {
-      await orca.plugin.request('stage.runDemoAction')
+      const res = await orca.plugin.request('stage.runDemoAction')
+      overlayElements = res.snapshot.elements
+      renderOverlayElements()
+      showToast(`扫描到 ${res.snapshot.elements.length} 个交互元素`)
       activeDrawerTab = 'actions'
       syncDrawerTabButtons()
       renderDrawer()
@@ -409,18 +677,14 @@ imeSink.addEventListener('compositionend', (ev) => {
   composing = false
   const text = ev.data || imeSink.value
   imeSink.value = ''
-  if (text) {
-    void orca.plugin.request('stage.insertText', { text })
-  }
+  if (text) void orca.plugin.request('stage.insertText', { text })
 })
 
 imeSink.addEventListener('input', () => {
   if (composing) return
   const text = imeSink.value
   imeSink.value = ''
-  if (text) {
-    void orca.plugin.request('stage.insertText', { text })
-  }
+  if (text) void orca.plugin.request('stage.insertText', { text })
 })
 
 imeSink.addEventListener('keydown', (ev) => {
@@ -461,7 +725,7 @@ imeSink.addEventListener('keydown', (ev) => {
   }
 })
 
-// Toolbar actions
+// Toolbar buttons
 btnLaunchChrome.onclick = async () => {
   btnLaunchChrome.disabled = true
   btnLaunchChrome.textContent = '正在启动 Chrome…'
@@ -501,6 +765,71 @@ btnConn.onclick = async () => {
   }
 }
 
+btnTakeover.onclick = async () => {
+  const next = !(currentState?.aiPaused ?? false)
+  const res = await orca.plugin.request('stage.setPaused', { paused: next })
+  renderState(res.state)
+}
+
+btnResumeAi.onclick = async () => {
+  const res = await orca.plugin.request('stage.resolveHumanRequest', { note: '用户点击交还给 AI' })
+  renderState(res.state)
+  showToast('已交还控制权给 AI')
+}
+
+btnOverlay.onclick = async () => {
+  const next = !(currentState?.overlayEnabled ?? false)
+  const res = await orca.plugin.request('stage.setOverlay', { enabled: next })
+  overlayElements = res.elements
+  renderState(res.state)
+  renderOverlayElements()
+  if (next) showToast(`已标注 ${overlayElements.length} 个交互元素`)
+}
+
+btnGrid.onclick = async () => {
+  gridOpen = !gridOpen
+  btnGrid.classList.toggle('active', gridOpen)
+  if (gridOpen) {
+    const res = await orca.plugin.request('stage.listTabs')
+    renderTabs(res.tabs, res.activeTabId)
+    renderTabGrid()
+    tabGridWrap.classList.add('show')
+  } else {
+    tabGridWrap.classList.remove('show')
+  }
+}
+
+btnGridClose.onclick = () => {
+  gridOpen = false
+  btnGrid.classList.remove('active')
+  tabGridWrap.classList.remove('show')
+}
+
+btnGridNew.onclick = async () => {
+  const res = await orca.plugin.request('stage.newTab', { url: 'https://www.google.com' })
+  gridOpen = false
+  btnGrid.classList.remove('active')
+  tabGridWrap.classList.remove('show')
+  renderState(res.state)
+  renderTabs(res.tabs, res.state.activeTabId)
+}
+
+btnRecord.onclick = async () => {
+  const res = await orca.plugin.request('stage.recordToggle', {})
+  recordedSteps = res.steps
+  renderState(res.state)
+  activeDrawerTab = 'record'
+  syncDrawerTabButtons()
+  drawer.classList.remove('collapsed')
+  renderDrawer()
+}
+
+btnPrivacy.onclick = () => {
+  privacyBlur = !privacyBlur
+  btnPrivacy.classList.toggle('active', privacyBlur)
+  viewportBox.classList.toggle('privacy-blur', privacyBlur)
+}
+
 tabSelect.onchange = async () => {
   if (!tabSelect.value) return
   const res = await orca.plugin.request('stage.attachTab', { tabId: tabSelect.value })
@@ -520,9 +849,16 @@ btnCloseTab.onclick = async () => {
   renderTabs(res.tabs, res.state.activeTabId)
 }
 
-btnTakeover.onclick = async () => {
-  const next = !(currentState?.aiPaused ?? false)
-  const res = await orca.plugin.request('stage.setPaused', { paused: next })
+deviceSelect.onchange = async () => {
+  const device = deviceSelect.value as DevicePreset
+  const res = await orca.plugin.request('stage.setDevice', { device })
+  renderState(res.state)
+  showToast(`视口已切换：${device}`)
+}
+
+presetSelect.onchange = async () => {
+  const preset = presetSelect.value as StreamPreset
+  const res = await orca.plugin.request('stage.setPreset', { preset })
   renderState(res.state)
 }
 
@@ -537,12 +873,6 @@ urlInput.addEventListener('keydown', (ev) => {
   }
 })
 
-presetSelect.onchange = async () => {
-  const preset = presetSelect.value as StreamPreset
-  const res = await orca.plugin.request('stage.setPreset', { preset })
-  renderState(res.state)
-}
-
 btnInspect.onclick = () => {
   inspectMode = !inspectMode
   btnInspect.classList.toggle('active', inspectMode)
@@ -556,11 +886,16 @@ btnShot.onclick = async () => {
   const bin = atob(res.dataBase64)
   const bytes = new Uint8Array(bin.length)
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-  await orca.files.saveAs({
-    suggestedName: res.filename,
-    mimeType: 'image/png',
-    data: bytes
+  await orca.files.saveAs({ suggestedName: res.filename, mimeType: 'image/png', data: bytes })
+  showToast('已保存高清 PNG 截图')
+}
+
+btnCopyBug.onclick = async () => {
+  const res = await orca.plugin.request('stage.buildBugReport', {
+    ...(lastInspect?.selector ? { inspectedSelector: lastInspect.selector } : {})
   })
+  await navigator.clipboard?.writeText(res.markdown)
+  showToast('已复制 AI 排障诊断包，可直接粘贴到对话')
 }
 
 document.querySelectorAll<HTMLButtonElement>('.dtab').forEach((btn) => {
@@ -575,7 +910,10 @@ document.querySelectorAll<HTMLButtonElement>('.dtab').forEach((btn) => {
 })
 
 btnClear.onclick = async () => {
-  const target = activeDrawerTab === 'mcp' ? 'all' : activeDrawerTab
+  const target =
+    activeDrawerTab === 'console' || activeDrawerTab === 'network' || activeDrawerTab === 'actions'
+      ? activeDrawerTab
+      : 'all'
   await orca.plugin.request('stage.clearLogs', { target })
   if (target === 'actions' || target === 'all') actions = []
   if (target === 'console' || target === 'all') consoleLogs = []
@@ -588,11 +926,24 @@ btnCollapse.onclick = () => {
   btnCollapse.textContent = collapsed ? '▴' : '▾'
 }
 
-// Subscribe to live worker pushes
+window.addEventListener('resize', () => {
+  if (currentState) renderState(currentState)
+  if (currentState?.overlayEnabled) renderOverlayElements()
+})
+
+// Worker push subscriptions
 orca.plugin.on('stage.frame', (frame) => renderFrame(frame))
 orca.plugin.on('stage.state', (s) => renderState(s))
 orca.plugin.on('stage.tabs', (payload) => renderTabs(payload.tabs, payload.activeTabId))
 orca.plugin.on('stage.aiCursor', (payload) => renderAiCursor(payload))
+orca.plugin.on('stage.overlay', (payload) => {
+  overlayElements = payload.elements
+  renderOverlayElements()
+})
+orca.plugin.on('stage.recorded', (payload) => {
+  recordedSteps = payload.steps
+  if (activeDrawerTab === 'record') renderDrawer()
+})
 orca.plugin.on('stage.action', (entry) => {
   actions = [entry, ...actions].slice(0, 80)
   if (activeDrawerTab === 'actions') renderDrawer()
@@ -613,6 +964,9 @@ void orca.plugin
     actions = res.actions
     consoleLogs = res.consoleLogs
     networkErrors = res.networkErrors
+    overlayElements = res.overlayElements
+    recordedSteps = res.recordedSteps
+    savedMacros = res.macros
     renderState(res.state)
     renderTabs(res.tabs, res.state.activeTabId)
     renderDrawer()

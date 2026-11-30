@@ -6,6 +6,13 @@ export interface McpToolDef {
   inputSchema: Record<string, unknown>
 }
 
+export interface McpRichContentResult {
+  __mcpContent: Array<
+    | { type: 'text'; text: string }
+    | { type: 'image'; data: string; mimeType: string }
+  >
+}
+
 export interface McpBridgeHandlers {
   listTools: () => McpToolDef[]
   callTool: (name: string, args: Record<string, unknown>) => Promise<unknown>
@@ -18,6 +25,10 @@ type JsonRpcRequest = {
   id?: string | number | null
   method: string
   params?: Record<string, unknown>
+}
+
+function isRichContent(v: unknown): v is McpRichContentResult {
+  return Boolean(v && typeof v === 'object' && Array.isArray((v as McpRichContentResult).__mcpContent))
 }
 
 function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
@@ -85,6 +96,7 @@ export class LocalMcpBridge {
       if (req.method === 'GET' && reqUrl.pathname === '/mcp') {
         return sendJson(res, 200, {
           name: 'chrome-live-stage',
+          version: '0.2.0',
           protocol: 'mcp-streamable-http',
           status: 'ready'
         })
@@ -107,7 +119,6 @@ export class LocalMcpBridge {
           })
         }
 
-        // Notifications have no id
         if (payload.id === undefined) {
           res.writeHead(202)
           return res.end()
@@ -124,7 +135,7 @@ export class LocalMcpBridge {
       server.once('error', (err) => reject(err))
       server.listen(port, '127.0.0.1', () => {
         this.server = server
-        this.handlers.onLog(`MCP bridge listening on http://127.0.0.1:${port}/mcp`)
+        this.handlers.onLog(`MCP bridge v0.2 listening on http://127.0.0.1:${port}/mcp`)
         resolve()
       })
     })
@@ -149,7 +160,7 @@ export class LocalMcpBridge {
           result: {
             protocolVersion: '2025-03-26',
             capabilities: { tools: {} },
-            serverInfo: { name: 'chrome-live-stage', version: '0.1.0' }
+            serverInfo: { name: 'chrome-live-stage', version: '0.2.0' }
           }
         }
       }
@@ -171,6 +182,13 @@ export class LocalMcpBridge {
         const name = String(params.name || '')
         const args = (params.arguments as Record<string, unknown> | undefined) || {}
         const result = await this.handlers.callTool(name, args)
+        if (isRichContent(result)) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { content: result.__mcpContent }
+          }
+        }
         const text = typeof result === 'string' ? result : JSON.stringify(result, null, 2)
         return {
           jsonrpc: '2.0',

@@ -1,6 +1,7 @@
-// Shared contract between Chrome Live Stage worker and HTML panel.
+// Shared contract between Chrome Live Stage worker and HTML panel (v0.2).
 
 export type StreamPreset = 'lite' | 'balanced' | 'sharp'
+export type DevicePreset = 'auto' | 'desktop' | 'tablet' | 'mobile'
 
 export interface ChromeTabInfo {
   id: string
@@ -26,9 +27,15 @@ export interface StageState {
   viewportHeight: number
   streaming: boolean
   streamPreset: StreamPreset
+  devicePreset: DevicePreset
+  fps: number
   aiPaused: boolean
   aiBusy: boolean
   aiStatusText: string
+  humanRequestReason: string | null
+  recording: boolean
+  recordedCount: number
+  overlayEnabled: boolean
   consoleErrorCount: number
   networkErrorCount: number
   lastError: string | null
@@ -38,6 +45,7 @@ export interface FramePayload {
   data: string // base64 jpeg
   width: number
   height: number
+  fps: number
   timestamp: number
 }
 
@@ -48,6 +56,7 @@ export interface AiCursorPayload {
   height: number
   kind: 'move' | 'click' | 'type' | 'scroll' | 'navigate' | 'done'
   label: string
+  box?: { x: number; y: number; width: number; height: number }
   timestamp: number
 }
 
@@ -74,6 +83,7 @@ export interface NetworkErrorEntry {
   status: number | string
   url: string
   reason: string
+  durationMs?: number
   timestamp: number
 }
 
@@ -109,6 +119,27 @@ export interface PageSnapshot {
   textPreview: string
 }
 
+export interface RecordedStep {
+  id: string
+  kind: 'navigate' | 'click' | 'type' | 'key' | 'scroll'
+  url?: string
+  selector?: string
+  label?: string
+  x?: number
+  y?: number
+  text?: string
+  key?: string
+  deltaY?: number
+  timestamp: number
+}
+
+export interface SavedMacro {
+  id: string
+  name: string
+  steps: RecordedStep[]
+  createdAt: number
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'stage.getState': {
@@ -119,6 +150,9 @@ declare module 'orca' {
         actions: ActionLogEntry[]
         consoleLogs: ConsoleLogEntry[]
         networkErrors: NetworkErrorEntry[]
+        overlayElements: SnapshotElement[]
+        recordedSteps: RecordedStep[]
+        macros: SavedMacro[]
       }
     }
     'stage.connect': { input?: { port?: number }; output: { state: StageState; tabs: ChromeTabInfo[] } }
@@ -155,11 +189,21 @@ declare module 'orca' {
     }
     'stage.insertText': { input: { text: string }; output: { ok: true } }
     'stage.setPaused': { input: { paused: boolean }; output: { state: StageState } }
+    'stage.resolveHumanRequest': { input?: { note?: string }; output: { state: StageState } }
     'stage.setPreset': { input: { preset: StreamPreset }; output: { state: StageState } }
+    'stage.setDevice': { input: { device: DevicePreset }; output: { state: StageState } }
+    'stage.setOverlay': { input: { enabled: boolean }; output: { state: StageState; elements: SnapshotElement[] } }
+    'stage.refreshOverlay': { input?: undefined; output: { elements: SnapshotElement[] } }
     'stage.inspectAt': { input: { x: number; y: number }; output: { element: InspectResult | null } }
     'stage.screenshot': { input?: undefined; output: { dataBase64: string; filename: string } }
     'stage.clearLogs': { input: { target: 'actions' | 'console' | 'network' | 'all' }; output: { ok: true } }
     'stage.runDemoAction': { input?: undefined; output: { snapshot: PageSnapshot } }
+    'stage.buildBugReport': { input?: { inspectedSelector?: string }; output: { markdown: string } }
+    'stage.recordToggle': { input?: { enabled?: boolean }; output: { state: StageState; steps: RecordedStep[] } }
+    'stage.recordSave': { input: { name: string }; output: { macros: SavedMacro[]; steps: RecordedStep[] } }
+    'stage.recordDelete': { input: { id: string }; output: { macros: SavedMacro[] } }
+    'stage.recordReplay': { input: { id?: string }; output: { ok: true; replayedSteps: number } }
+    'stage.recordExport': { input?: { id?: string; format?: 'playwright' | 'json' }; output: { content: string; filename: string } }
   }
 
   interface PluginPanelEvents {
@@ -170,6 +214,8 @@ declare module 'orca' {
     'stage.action': ActionLogEntry
     'stage.console': ConsoleLogEntry
     'stage.network': NetworkErrorEntry
+    'stage.overlay': { elements: SnapshotElement[]; viewportWidth: number; viewportHeight: number }
+    'stage.recorded': { steps: RecordedStep[] }
   }
 }
 

@@ -5,6 +5,7 @@ import path from 'node:path'
 import type {
   ChromeTabInfo,
   ConsoleLogEntry,
+  DevicePreset,
   FramePayload,
   InspectResult,
   NetworkErrorEntry,
@@ -39,9 +40,18 @@ export const STREAM_PRESETS: Record<
   StreamPreset,
   { quality: number; maxWidth: number; maxHeight: number; minFrameIntervalMs: number }
 > = {
-  lite: { quality: 45, maxWidth: 720, maxHeight: 540, minFrameIntervalMs: 165 },
-  balanced: { quality: 62, maxWidth: 960, maxHeight: 680, minFrameIntervalMs: 90 },
-  sharp: { quality: 78, maxWidth: 1280, maxHeight: 860, minFrameIntervalMs: 130 }
+  lite: { quality: 46, maxWidth: 720, maxHeight: 540, minFrameIntervalMs: 165 },
+  balanced: { quality: 64, maxWidth: 960, maxHeight: 680, minFrameIntervalMs: 90 },
+  sharp: { quality: 80, maxWidth: 1280, maxHeight: 860, minFrameIntervalMs: 125 }
+}
+
+export const DEVICE_PRESETS: Record<
+  Exclude<DevicePreset, 'auto'>,
+  { width: number; height: number; deviceScaleFactor: number; mobile: boolean }
+> = {
+  desktop: { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false },
+  tablet: { width: 820, height: 1180, deviceScaleFactor: 2, mobile: true },
+  mobile: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }
 }
 
 const MAX_FRAME_BASE64_BYTES = 210_000 // safely below Orca's 256 KiB post limit
@@ -109,11 +119,9 @@ export async function probeCdpPort(port: number, timeoutMs = 1500): Promise<CdpE
 }
 
 export async function discoverChromeEndpoint(preferredPort: number): Promise<CdpEndpoint | null> {
-  // 1. Check preferred CDP port first
   const direct = await probeCdpPort(preferredPort)
   if (direct) return direct
 
-  // 2. Check Chrome 136+ DevToolsActivePort (chrome://inspect/#remote-debugging)
   for (const filePath of getChromeActivePortPaths()) {
     try {
       if (!fs.existsSync(filePath)) continue
@@ -173,13 +181,9 @@ export async function launchDebugChrome(options: {
     options.initialUrl || 'about:blank'
   ]
 
-  const child = spawn(exe, args, {
-    detached: true,
-    stdio: 'ignore'
-  })
+  const child = spawn(exe, args, { detached: true, stdio: 'ignore' })
   child.unref()
 
-  // Wait up to 10s for CDP to come up
   const deadline = Date.now() + 10_000
   while (Date.now() < deadline) {
     const endpoint = await probeCdpPort(options.port, 800)
@@ -197,9 +201,11 @@ export class CdpPageClient {
   private callbacks: CdpClientCallbacks
   private streaming = false
   private preset: StreamPreset = 'balanced'
+  private devicePreset: DevicePreset = 'auto'
   private lastFrameAt = 0
+  private frameTimestamps: number[] = []
   private lastViewport = { width: 1280, height: 800 }
-  private requestMeta = new Map<string, { method: string; url: string }>()
+  private requestMeta = new Map<string, { method: string; url: string; startedAt: number }>()
   private lastSnapshotRefs = new Map<string, SnapshotElement>()
   private activeEndpoint: CdpEndpoint | null = null
   private activeTabId: string | null = null
@@ -230,6 +236,10 @@ export class CdpPageClient {
 
   get viewport(): { width: number; height: number } {
     return { ...this.lastViewport }
+  }
+
+  get currentDevice(): DevicePreset {
+    return this.devicePreset
   }
 
   getRef(ref: string): SnapshotElement | undefined {
@@ -269,8 +279,17 @@ export class CdpPageClient {
       method: 'PUT'
     }).catch(() => fetch(`http://127.0.0.1:${this.activeEndpoint!.port}/json/new?${targetUrl}`))
     if (!res.ok) throw new Error(`新建标签页失败 (${res.status})`)
-    const tab = (await res.json()) as ChromeTabInfo
-    return tab
+    const t = (await res.json()) as ChromeTabInfo
+    const info: ChromeTabInfo = {
+      id: t.id,
+      title: t.title || t.url || 'Untitled',
+      url: t.url || 'about:blank',
+      type: t.type || 'page'
+    }
+    if (typeof t.webSocketDebuggerUrl === 'string' && t.webSocketDebuggerUrl) {
+      info.webSocketDebuggerUrl = t.webSocketDebuggerUrl
+    }
+    return info
   }
 
   async closeTab(tabId: string): Promise<void> {
@@ -321,7 +340,6 @@ export class CdpPageClient {
       })
     })
 
-    // Enable core CDP domains
     await Promise.allSettled([
       this.send('Page.enable'),
       this.send('Runtime.enable'),
@@ -329,6 +347,9 @@ export class CdpPageClient {
       this.send('Log.enable')
     ])
 
+    if (this.devicePreset !== 'auto') {
+      await this.setDevicePreset(this.devicePreset).catch(() => {})
+    }
     await this.refreshViewportMetrics()
     await this.startScreencast(preset)
   }
@@ -336,6 +357,7 @@ export class CdpPageClient {
   detach(): void {
     this.streaming = false
     this.activeTabId = null
+    this.frameTimestamps = []
     this.requestMeta.clear()
     if (this.ws) {
       const old = this.ws
@@ -352,6 +374,28 @@ export class CdpPageClient {
   disconnectAll(): void {
     this.detach()
     this.activeEndpoint = null
+  }
+
+  async setDevicePreset(device: DevicePreset): Promise<{ width: number; height: number }> {
+    this.devicePreset = device
+    if (!this.isAttached) return this.lastViewport
+    if (device === 'auto') {
+      await this.send('Emulation.clearDeviceMetricsOverride').catch(() => {})
+      await this.send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {})
+    } else {
+      const spec = DEVICE_PRESETS[device]
+      await this.send('Emulation.setDeviceMetricsOverride', {
+        width: spec.width,
+        height: spec.height,
+        deviceScaleFactor: spec.deviceScaleFactor,
+        mobile: spec.mobile
+      })
+      await this.send('Emulation.setTouchEmulationEnabled', { enabled: spec.mobile }).catch(() => {})
+      this.lastViewport = { width: spec.width, height: spec.height }
+    }
+    await this.refreshViewportMetrics()
+    await this.startScreencast(this.preset)
+    return this.lastViewport
   }
 
   async startScreencast(preset: StreamPreset): Promise<void> {
@@ -418,9 +462,10 @@ export class CdpPageClient {
   async navigate(url: string): Promise<{ url: string }> {
     let normalized = url.trim()
     if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(normalized)) {
-      normalized = normalized.includes('.') || normalized.startsWith('localhost')
-        ? `https://${normalized}`
-        : `https://www.google.com/search?q=${encodeURIComponent(normalized)}`
+      normalized =
+        normalized.includes('.') || normalized.startsWith('localhost')
+          ? `https://${normalized}`
+          : `https://www.google.com/search?q=${encodeURIComponent(normalized)}`
     }
     await this.send('Page.navigate', { url: normalized })
     return { url: normalized }
@@ -609,7 +654,12 @@ export class CdpPageClient {
     selector?: string
     x?: number
     y?: number
-  }): Promise<{ x: number; y: number; label: string }> {
+  }): Promise<{
+    x: number
+    y: number
+    label: string
+    box?: { x: number; y: number; width: number; height: number }
+  }> {
     if (typeof target.x === 'number' && typeof target.y === 'number') {
       return { x: target.x, y: target.y, label: `(${Math.round(target.x)}, ${Math.round(target.y)})` }
     }
@@ -619,16 +669,36 @@ export class CdpPageClient {
       if (!found) {
         throw new Error(`未找到元素引用 ${normalized}，请先调用 chrome_snapshot 获取最新页面元素`)
       }
-      return { x: found.x, y: found.y, label: `${found.name} (${normalized})` }
+      return {
+        x: found.x,
+        y: found.y,
+        label: `${found.name} (${normalized})`,
+        box: {
+          x: Math.max(0, Math.round(found.x - found.width / 2)),
+          y: Math.max(0, Math.round(found.y - found.height / 2)),
+          width: found.width,
+          height: found.height
+        }
+      }
     }
     if (target.selector) {
-      const found = await this.evalJs<{ x: number; y: number; label: string } | null>(`(() => {
+      const found = await this.evalJs<{
+        x: number
+        y: number
+        label: string
+        box: { x: number; y: number; width: number; height: number }
+      } | null>(`(() => {
         const el = document.querySelector(${JSON.stringify(target.selector)});
         if (!el) return null;
         el.scrollIntoView({ block: 'center', inline: 'center' });
         const r = el.getBoundingClientRect();
         const txt = (el.getAttribute('aria-label') || el.innerText || el.tagName).trim().slice(0, 40);
-        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), label: txt };
+        return {
+          x: Math.round(r.left + r.width / 2),
+          y: Math.round(r.top + r.height / 2),
+          label: txt,
+          box: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
+        };
       })()`)
       if (!found) throw new Error(`未匹配到选择器: ${target.selector}`)
       return found
@@ -637,26 +707,30 @@ export class CdpPageClient {
   }
 
   async inspectAt(x: number, y: number): Promise<InspectResult | null> {
-    return await this.evalJs<InspectResult | null>(`(() => {
+    const raw = await this.evalJs<InspectResult | null>(`(() => {
       const el = document.elementFromPoint(${Math.round(x)}, ${Math.round(y)});
       if (!el) return null;
       const r = el.getBoundingClientRect();
       const tag = el.tagName.toLowerCase();
       let selector = tag;
       if (el.id) selector = '#' + CSS.escape(el.id);
+      else if (el.getAttribute('data-testid')) selector = '[data-testid="' + el.getAttribute('data-testid') + '"]';
       else if (el.classList && el.classList.length > 0) {
         selector = tag + '.' + Array.from(el.classList).slice(0, 3).map((c) => CSS.escape(c)).join('.');
       }
-      return {
+      const res = {
         tag,
         selector,
         id: el.id || '',
         classes: Array.from(el.classList || []).join(' '),
         text: (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120),
-        href: el.getAttribute('href') || undefined,
         rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
       };
+      const href = el.getAttribute('href');
+      if (href) res.href = href;
+      return res;
     })()`)
+    return raw
   }
 
   async captureScreenshotPng(): Promise<string> {
@@ -673,7 +747,13 @@ export class CdpPageClient {
   }
 
   private handleMessage(raw: string): void {
-    let msg: { id?: number; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { message?: string } }
+    let msg: {
+      id?: number
+      method?: string
+      params?: Record<string, unknown>
+      result?: unknown
+      error?: { message?: string }
+    }
     try {
       msg = JSON.parse(raw)
     } catch {
@@ -700,7 +780,6 @@ export class CdpPageClient {
       const sessionId = Number(p.sessionId)
       const data = String(p.data || '')
       const meta = (p.metadata || {}) as { deviceWidth?: number; deviceHeight?: number }
-      // Always ACK promptly so Chrome keeps pushing frames
       void this.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
 
       const now = Date.now()
@@ -709,10 +788,17 @@ export class CdpPageClient {
       if (data.length === 0 || data.length > MAX_FRAME_BASE64_BYTES) return
       this.lastFrameAt = now
 
+      this.frameTimestamps.push(now)
+      const cutoff = now - 2000
+      while (this.frameTimestamps.length > 0 && this.frameTimestamps[0] < cutoff) {
+        this.frameTimestamps.shift()
+      }
+      const fps = Math.max(1, Math.round(this.frameTimestamps.length / 2))
+
       const width = Math.round(meta.deviceWidth || this.lastViewport.width)
       const height = Math.round(meta.deviceHeight || this.lastViewport.height)
       if (width > 0 && height > 0) this.lastViewport = { width, height }
-      this.callbacks.onFrame({ data, width, height, timestamp: now })
+      this.callbacks.onFrame({ data, width, height, fps, timestamp: now })
       return
     }
 
@@ -759,7 +845,7 @@ export class CdpPageClient {
       const reqId = String(p.requestId || '')
       const req = (p.request || {}) as { method?: string; url?: string }
       if (reqId && req.url) {
-        this.requestMeta.set(reqId, { method: req.method || 'GET', url: req.url })
+        this.requestMeta.set(reqId, { method: req.method || 'GET', url: req.url, startedAt: Date.now() })
         if (this.requestMeta.size > 300) {
           const firstKey = this.requestMeta.keys().next().value
           if (firstKey) this.requestMeta.delete(firstKey)
@@ -773,14 +859,16 @@ export class CdpPageClient {
       const resp = (p.response || {}) as { status?: number; statusText?: string; url?: string }
       if (typeof resp.status === 'number' && resp.status >= 400) {
         const meta = this.requestMeta.get(reqId)
-        this.callbacks.onNetworkError({
+        const entry: NetworkErrorEntry = {
           id: nextId('net'),
           method: meta?.method || 'GET',
           status: resp.status,
           url: (resp.url || meta?.url || '').slice(0, 260),
           reason: resp.statusText || `HTTP ${resp.status}`,
           timestamp: Date.now()
-        })
+        }
+        if (meta?.startedAt) entry.durationMs = Math.max(0, Date.now() - meta.startedAt)
+        this.callbacks.onNetworkError(entry)
       }
       return
     }
@@ -790,14 +878,16 @@ export class CdpPageClient {
       const meta = this.requestMeta.get(reqId)
       const reason = String(p.errorText || 'Network error')
       if (reason === 'net::ERR_ABORTED') return
-      this.callbacks.onNetworkError({
+      const entry: NetworkErrorEntry = {
         id: nextId('net'),
         method: meta?.method || 'GET',
         status: 'ERR',
         url: (meta?.url || '').slice(0, 260),
         reason,
         timestamp: Date.now()
-      })
+      }
+      if (meta?.startedAt) entry.durationMs = Math.max(0, Date.now() - meta.startedAt)
+      this.callbacks.onNetworkError(entry)
     }
   }
 }

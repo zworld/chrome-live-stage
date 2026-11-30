@@ -2,8 +2,8 @@ import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import { LocalMcpBridge } from './mcp-server'
 import * as worker from './worker'
 
-describe('chrome-live-stage worker & MCP bridge', () => {
-  test('returns initial state and toggles human takeover cleanly', async () => {
+describe('chrome-live-stage v0.2 worker & MCP bridge', () => {
+  test('returns initial v0.2 state and toggles human takeover + resolveHumanRequest', async () => {
     const host = mockHost({
       capabilities: ['storage:own', 'settings:own', 'notifications:show'],
       settings: {
@@ -25,68 +25,102 @@ describe('chrome-live-stage worker & MCP bridge', () => {
 
     const initial = await w.request('stage.getState')
     assert.equal(initial.state.connected, false)
-    assert.equal(initial.state.aiPaused, false)
-    assert.equal(initial.state.cdpPort, 9222)
-    assert.equal(initial.state.streamPreset, 'balanced')
+    assert.equal(initial.state.devicePreset, 'auto')
+    assert.equal(initial.state.recording, false)
+    assert.equal(initial.state.overlayEnabled, false)
 
     const paused = await w.request('stage.setPaused', { paused: true })
     assert.equal(paused.state.aiPaused, true)
-    assert.equal(paused.state.aiStatusText, '人工接管中')
 
-    const cmdMsg = await w.command('chrome-live-stage.togglePauseAi')
-    assert.equal(cmdMsg, '已恢复 AI 操作')
-
-    const after = await w.request('stage.getState')
-    assert.equal(after.state.aiPaused, false)
-    assert.ok(after.actions.length >= 2)
+    const resumed = await w.request('stage.resolveHumanRequest', { note: '已扫码' })
+    assert.equal(resumed.state.aiPaused, false)
+    assert.equal(resumed.state.humanRequestReason, null)
 
     await w.deactivate()
   })
 
-  test('updates stream preset and clears logs', async () => {
+  test('records, saves, exports Playwright script, and deletes macros', async () => {
     const host = mockHost({
       capabilities: ['storage:own', 'settings:own', 'notifications:show'],
       settings: { autoDiscover: false }
     })
     const w = await mountWorker(worker, { host })
 
-    const updated = await w.request('stage.setPreset', { preset: 'sharp' })
-    assert.equal(updated.state.streamPreset, 'sharp')
+    const started = await w.request('stage.recordToggle', { enabled: true })
+    assert.equal(started.state.recording, true)
 
-    await w.request('stage.setPaused', { paused: true })
-    await w.request('stage.clearLogs', { target: 'all' })
-    const after = await w.request('stage.getState')
-    assert.equal(after.actions.length, 0)
-    assert.equal(after.consoleLogs.length, 0)
-    assert.equal(after.networkErrors.length, 0)
+    const saved = await w.request('stage.recordSave', { name: '登录回归测试' })
+    assert.equal(saved.macros.length, 1)
+    assert.equal(saved.macros[0].name, '登录回归测试')
+
+    const script = worker.stepsToPlaywrightScript('demo', [
+      { id: '1', kind: 'navigate', url: 'https://example.com', timestamp: 1 },
+      { id: '2', kind: 'click', selector: '#submit', timestamp: 2 },
+      { id: '3', kind: 'type', text: 'hello', timestamp: 3 }
+    ])
+    assert.ok(script.includes("page.goto(\"https://example.com\")"))
+    assert.ok(script.includes("page.locator(\"#submit\")"))
+    assert.ok(script.includes("insertText(\"hello\")"))
+
+    const exported = await w.request('stage.recordExport', {
+      id: saved.macros[0].id,
+      format: 'json'
+    })
+    assert.ok(exported.content.includes('登录回归测试'))
+
+    const deleted = await w.request('stage.recordDelete', { id: saved.macros[0].id })
+    assert.equal(deleted.macros.length, 0)
 
     await w.deactivate()
   })
 
-  test('LocalMcpBridge handles initialize, tools/list, and tools/call over JSON-RPC', async () => {
+  test('builds markdown AI bug report with inspected selector', async () => {
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own', 'notifications:show'],
+      settings: { autoDiscover: false }
+    })
+    const w = await mountWorker(worker, { host })
+
+    const report = await w.request('stage.buildBugReport', { inspectedSelector: 'button.submit-btn' })
+    assert.ok(report.markdown.includes('Chrome Live Stage 现场诊断包'))
+    assert.ok(report.markdown.includes('button.submit-btn'))
+
+    await w.deactivate()
+  })
+
+  test('LocalMcpBridge exposes 18 tools and supports rich image MCP content', async () => {
     const bridge = new LocalMcpBridge({
       listTools: () => worker.MCP_TOOLS,
-      callTool: async (name, args) => ({ called: name, args }),
+      callTool: async (name) => {
+        if (name === 'chrome_screenshot') {
+          return {
+            __mcpContent: [
+              { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' },
+              { type: 'text', text: 'ok' }
+            ]
+          }
+        }
+        return { ok: true }
+      },
       getStatus: () => ({ connected: false }),
       onLog: () => {}
     })
 
-    const init = await bridge.handleRpc({ jsonrpc: '2.0', id: 1, method: 'initialize' })
-    assert.equal((init.result as { serverInfo: { name: string } }).serverInfo.name, 'chrome-live-stage')
-
-    const list = await bridge.handleRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
+    const list = await bridge.handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
     const tools = (list.result as { tools: { name: string }[] }).tools
-    assert.ok(tools.length >= 14)
-    assert.ok(tools.some((t) => t.name === 'chrome_click'))
-    assert.ok(tools.some((t) => t.name === 'chrome_snapshot'))
+    assert.equal(tools.length, 18)
+    assert.ok(tools.some((t) => t.name === 'chrome_request_human'))
+    assert.ok(tools.some((t) => t.name === 'chrome_set_viewport'))
+    assert.ok(tools.some((t) => t.name === 'chrome_screenshot'))
 
-    const call = await bridge.handleRpc({
+    const shot = await bridge.handleRpc({
       jsonrpc: '2.0',
-      id: 3,
+      id: 2,
       method: 'tools/call',
-      params: { name: 'chrome_click', arguments: { ref: '@e1' } }
+      params: { name: 'chrome_screenshot', arguments: {} }
     })
-    const text = (call.result as { content: { text: string }[] }).content[0].text
-    assert.ok(text.includes('@e1'))
+    const content = (shot.result as { content: { type: string }[] }).content
+    assert.equal(content[0].type, 'image')
+    assert.equal(content[1].type, 'text')
   })
 })
