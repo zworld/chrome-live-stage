@@ -1,3 +1,5 @@
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   CdpPageClient,
@@ -5,22 +7,29 @@ import {
   launchDebugChrome,
   probeCdpPort
 } from './cdp-client'
+import { ChromeExtensionBridge } from './extension-bridge'
 import { LocalMcpBridge, type McpRichContentResult, type McpToolDef } from './mcp-server'
+import { MacOsPipManager } from './pip-window'
 import type {
   ActionLogEntry,
+  AiCursorPayload,
   ChromeTabInfo,
   ConsoleLogEntry,
   DevicePreset,
+  FramePayload,
   NetworkErrorEntry,
   RecordedStep,
   SavedMacro,
   SnapshotElement,
   StageState,
-  StreamPreset
+  StreamPreset,
+  UiMode
 } from './protocol'
+import type { SimpleWsClient } from './ws-server'
 
 const MAX_LOG_ITEMS = 80
 const STORAGE_MACROS = 'saved_macros_v1'
+const STORAGE_UI_MODE = 'ui_mode_v1'
 
 let activeCleanup: (() => Promise<void>) | null = null
 
@@ -61,12 +70,12 @@ export function stepsToPlaywrightScript(name: string, steps: RecordedStep[]): st
 export const MCP_TOOLS: McpToolDef[] = [
   {
     name: 'chrome_status',
-    description: '获取 Chrome Live Stage 连接状态、当前视口/设备模式、活跃标签页、AI 接管状态与错误计数。',
+    description: '获取 Chrome Live Stage 连接状态（含主 Chrome 扩展/CDP 模式、悬浮窗状态）、当前视口、活跃标签页、AI 接管状态与错误计数。',
     inputSchema: { type: 'object', properties: {} }
   },
   {
     name: 'chrome_connect',
-    description: '自动探测并连接本机 Chrome；若未运行且 launchIfMissing=true，则一键启动持久化登录态 Chrome。',
+    description: '自动连接已运行的 Chrome（优先主 Chrome MV3 扩展，其次 CDP 端口 / DevToolsActivePort）；若未运行且 launchIfMissing=true，则启动持久化登录态 Chrome。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -83,7 +92,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'chrome_switch_tab',
-    description: '切换到指定 tabId 并在 Orca 小屏实时直播该标签页。',
+    description: '切换到指定 tabId 并在 Orca 小屏和悬浮窗实时直播该标签页。',
     inputSchema: {
       type: 'object',
       required: ['tabId'],
@@ -100,10 +109,11 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'chrome_navigate',
-    description: '让当前标签页导航到指定 URL，或执行 back / forward / reload。',
+    description: '让当前或指定 tabId 标签页导航到指定 URL，或执行 back / forward / reload。',
     inputSchema: {
       type: 'object',
       properties: {
+        tabId: { type: 'string', description: '可选：先切换到该标签页再执行' },
         url: { type: 'string' },
         action: { type: 'string', enum: ['goto', 'back', 'forward', 'reload'] }
       }
@@ -111,23 +121,30 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'chrome_snapshot',
-    description: '读取当前页面可视化交互元素清单（@e1, @e2...）与页面文本摘要，供精准点击与输入。',
+    description: '读取当前或指定 tabId 页面可视化交互元素清单（@e1, @e2...）与页面文本摘要。',
     inputSchema: {
       type: 'object',
-      properties: { maxElements: { type: 'integer' } }
+      properties: {
+        tabId: { type: 'string' },
+        maxElements: { type: 'integer' }
+      }
     }
   },
   {
     name: 'chrome_screenshot',
-    description: '截取当前真实 Chrome 页面高清 PNG 图像并作为 MCP image 返回（视觉模型可直接看图）。',
-    inputSchema: { type: 'object', properties: {} }
+    description: '截取当前或指定 tabId 真实 Chrome 页面高清 PNG 并作为 MCP image 返回（视觉模型可直接看图）。',
+    inputSchema: {
+      type: 'object',
+      properties: { tabId: { type: 'string' } }
+    }
   },
   {
     name: 'chrome_click',
-    description: '在真实 Chrome 中点击元素（支持 @eN、CSS selector 或 x/y），并在 Orca 小屏高亮目标框与播放 AI 光标波纹。',
+    description: '在真实 Chrome 中点击元素（支持 @eN、CSS selector 或 x/y），并在小屏与悬浮窗同步高亮目标框与 AI 光标波纹。',
     inputSchema: {
       type: 'object',
       properties: {
+        tabId: { type: 'string' },
         ref: { type: 'string' },
         selector: { type: 'string' },
         x: { type: 'number' },
@@ -138,11 +155,12 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'chrome_type',
-    description: '向指定输入框输入文本（支持中文），可选清空与回车提交，同步在小屏高亮目标输入框。',
+    description: '向指定输入框输入文本（支持中文），可选清空与回车提交，同步高亮目标输入框。',
     inputSchema: {
       type: 'object',
       required: ['text'],
       properties: {
+        tabId: { type: 'string' },
         ref: { type: 'string' },
         selector: { type: 'string' },
         text: { type: 'string' },
@@ -185,16 +203,16 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'chrome_eval',
-    description: '在当前页面上下文执行一段 JavaScript 并返回 JSON 结果。',
+    description: '在当前或指定 tabId 页面上下文执行一段 JavaScript 并返回 JSON 结果。',
     inputSchema: {
       type: 'object',
       required: ['expression'],
-      properties: { expression: { type: 'string' } }
+      properties: { tabId: { type: 'string' }, expression: { type: 'string' } }
     }
   },
   {
     name: 'chrome_set_viewport',
-    description: '切换 Chrome 视口模拟模式（auto / desktop / tablet / mobile iPhone 390x844），便于全栈响应式调试。',
+    description: '切换 Chrome 视口模拟模式（auto / desktop / tablet / mobile iPhone 390x844）。',
     inputSchema: {
       type: 'object',
       required: ['device'],
@@ -211,14 +229,22 @@ export const MCP_TOOLS: McpToolDef[] = [
     }
   },
   {
+    name: 'chrome_open_pip',
+    description: '打开或关闭 macOS 全局置顶悬浮画中画小窗（脱离 Orca 主窗口，切到其他软件也能在屏幕角落实时观看与接管 Chrome）。',
+    inputSchema: {
+      type: 'object',
+      properties: { open: { type: 'boolean', description: 'true 打开悬浮小窗，false 关闭' } }
+    }
+  },
+  {
     name: 'chrome_request_human',
-    description: '遇到登录、扫码、二次验证或验证码时呼叫用户接管：小屏弹出醒目横幅与桌面通知，等待用户在小屏完成操作并点击「交还给 AI」后自动继续。',
+    description: '遇到登录、扫码、二次验证或验证码时呼叫用户接管：小屏与悬浮窗弹出协助横幅与桌面通知，等待用户完成并点「交还给 AI」后自动继续。',
     inputSchema: {
       type: 'object',
       required: ['reason'],
       properties: {
-        reason: { type: 'string', description: '需要用户协助的具体说明，如「请完成飞书扫码登录」' },
-        timeoutMs: { type: 'integer', description: '最长等待毫秒数，默认 120000' }
+        reason: { type: 'string' },
+        timeoutMs: { type: 'integer' }
       }
     }
   },
@@ -243,6 +269,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let autoDiscover = settings.autoDiscover !== false
   let chromeProfileDir = typeof settings.chromeProfileDir === 'string' ? settings.chromeProfileDir : ''
 
+  const extensionPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../chrome-extension')
+
   let tabs: ChromeTabInfo[] = []
   let actions: ActionLogEntry[] = []
   let consoleLogs: ConsoleLogEntry[] = []
@@ -250,25 +278,51 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let overlayElements: SnapshotElement[] = []
   let recordedSteps: RecordedStep[] = []
   let savedMacros: SavedMacro[] = []
+  let lastFrame: FramePayload | null = null
+  let savedUiMode: UiMode = 'codex'
 
-  // Load persisted macros
   try {
     const rawMacros = await orca.storage.get(STORAGE_MACROS)
     if (Array.isArray(rawMacros)) savedMacros = rawMacros as unknown as SavedMacro[]
+    const rawMode = await orca.storage.get(STORAGE_UI_MODE)
+    if (rawMode === 'pro' || rawMode === 'codex') savedUiMode = rawMode
   } catch {
-    savedMacros = []
+    // defaults
   }
 
   let pendingHumanResolver: ((result: { resumedByUser: boolean; note?: string }) => void) | null = null
+  const pipClients = new Set<SimpleWsClient>()
+
+  function broadcastPip(msg: unknown): void {
+    if (pipClients.size === 0) return
+    const raw = JSON.stringify(msg)
+    for (const c of pipClients) {
+      if (c.open) c.sendText(raw)
+      else pipClients.delete(c)
+    }
+  }
+
+  const pipManager = new MacOsPipManager({
+    onStateChange: (open) => {
+      state.pipOpen = open
+      pushState()
+    },
+    onLog: (msg) => orca.log(msg)
+  })
 
   const state: StageState = {
     connected: false,
     connecting: false,
     cdpPort,
     cdpSource: null,
+    extensionConnected: false,
+    extensionPath,
     browserVersion: null,
     mcpUrl: `http://127.0.0.1:${mcpPort}/mcp`,
     mcpListening: false,
+    pipOpen: false,
+    pipSupported: pipManager.supported,
+    uiMode: savedUiMode,
     activeTabId: null,
     activeUrl: '',
     activeTitle: '',
@@ -291,7 +345,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   function pushState(): void {
-    orca.panels.post('stage.state', { ...state })
+    const snap = { ...state }
+    orca.panels.post('stage.state', snap)
+    broadcastPip({ type: 'state', state: snap })
     void updateStatusBar()
   }
 
@@ -306,7 +362,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             : state.aiBusy
               ? 'Chrome: AI 操作中'
               : state.connected
-                ? `Chrome: ${state.activeTitle ? state.activeTitle.slice(0, 14) : '已连接'}`
+                ? `${state.cdpSource === 'extension' ? '主Chrome' : 'Chrome'}: ${state.activeTitle ? state.activeTitle.slice(0, 12) : '已连'}`
                 : 'Chrome: 未连接'
       const tone = state.humanRequestReason || state.aiPaused
         ? 'warning'
@@ -320,7 +376,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         text,
         tone,
         tooltip: state.connected
-          ? `已连接 ${state.browserVersion || 'Chrome'} (:${state.cdpPort}) · ${state.fps}fps · MCP ${state.mcpUrl}`
+          ? `已连接 ${state.browserVersion || 'Chrome'} · ${state.fps}fps · MCP ${state.mcpUrl}`
           : 'Chrome Live Stage — 点击连接真实 Chrome'
       })
     } catch {
@@ -364,12 +420,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   function emitAiCursor(
     x: number,
     y: number,
-    kind: 'move' | 'click' | 'type' | 'scroll' | 'navigate' | 'done',
+    kind: AiCursorPayload['kind'],
     label: string,
     box?: { x: number; y: number; width: number; height: number }
   ): void {
     const vp = cdp.viewport
-    const payload = {
+    const payload: AiCursorPayload = {
       x,
       y,
       width: vp.width,
@@ -377,18 +433,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       kind,
       label: label.slice(0, 60),
       timestamp: Date.now()
-    } as {
-      x: number
-      y: number
-      width: number
-      height: number
-      kind: 'move' | 'click' | 'type' | 'scroll' | 'navigate' | 'done'
-      label: string
-      box?: { x: number; y: number; width: number; height: number }
-      timestamp: number
     }
     if (box) payload.box = box
     orca.panels.post('stage.aiCursor', payload)
+    broadcastPip({ type: 'aiCursor', cursor: payload })
   }
 
   async function syncOverlayIfEnabled(): Promise<SnapshotElement[]> {
@@ -411,11 +459,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   const cdp = new CdpPageClient({
     onFrame: (frame) => {
+      lastFrame = frame
       state.viewportWidth = frame.width
       state.viewportHeight = frame.height
       state.fps = frame.fps
       state.streaming = true
       orca.panels.post('stage.frame', frame)
+      broadcastPip({ type: 'frame', frame })
     },
     onConsole: (entry) => {
       consoleLogs = [entry, ...consoleLogs].slice(0, MAX_LOG_ITEMS)
@@ -457,6 +507,67 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     onLog: (msg) => orca.log(msg)
   })
 
+  const extBridge = new ChromeExtensionBridge({
+    onConnected: async ({ browserVersion, tabs: extTabs }) => {
+      state.extensionConnected = true
+      cdp.useExtensionMode(true)
+      state.connected = true
+      state.connecting = false
+      state.cdpSource = 'extension'
+      state.browserVersion = browserVersion
+      state.lastError = null
+      tabs = extTabs
+      orca.panels.post('stage.tabs', { tabs, activeTabId: state.activeTabId })
+      recordAction('system', '主 Chrome 扩展已接入', `${browserVersion} (${extTabs.length} 个标签页)`)
+      if (extTabs.length > 0) {
+        await attachTabById(extTabs[0].id).catch(() => {})
+      } else {
+        pushState()
+      }
+    },
+    onDisconnected: () => {
+      state.extensionConnected = false
+      if (state.cdpSource === 'extension') {
+        cdp.disconnectAll()
+        state.connected = false
+        state.streaming = false
+        state.cdpSource = null
+        state.activeTabId = null
+        pushState()
+        recordAction('system', '主 Chrome 扩展断开', '可重新打开主 Chrome 扩展或改用 CDP 端口连接')
+      } else {
+        pushState()
+      }
+    },
+    onTabsChanged: (nextTabs) => {
+      if (!cdp.isUsingExtension) return
+      tabs = nextTabs
+      const cur = tabs.find((t) => t.id === state.activeTabId)
+      if (cur) {
+        state.activeTitle = cur.title
+        state.activeUrl = cur.url
+      }
+      orca.panels.post('stage.tabs', { tabs, activeTabId: state.activeTabId })
+      pushState()
+    },
+    onFocusTab: (tabId) => {
+      if (!cdp.isUsingExtension) return
+      void attachTabById(tabId).catch(() => {})
+    },
+    onCdpEvent: (_tabId, method, params) => {
+      if (!cdp.isUsingExtension) return
+      cdp.handleExternalCdpEvent(method, params)
+    },
+    onTabDetached: (_tabId, reason) => {
+      if (!cdp.isUsingExtension) return
+      state.streaming = false
+      state.activeTabId = null
+      recordAction('system', '扩展标签页分离', reason)
+      pushState()
+    }
+  })
+  cdp.setExtensionBridge(extBridge)
+
   async function refreshTabs(): Promise<ChromeTabInfo[]> {
     if (!cdp.isConnected) {
       tabs = []
@@ -497,6 +608,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   async function connectChrome(overridePort?: number): Promise<{ state: StageState; tabs: ChromeTabInfo[] }> {
+    // Prefer already-connected MV3 main Chrome extension when no explicit port override
+    if (!overridePort && extBridge.connected) {
+      cdp.useExtensionMode(true)
+      state.connected = true
+      state.connecting = false
+      state.cdpSource = 'extension'
+      state.browserVersion = extBridge.browserVersion
+      const list = await refreshTabs()
+      if (list.length > 0 && !cdp.isAttached) {
+        await attachTabById(list[0].id)
+      } else {
+        pushState()
+      }
+      return { state: { ...state }, tabs: list }
+    }
+
     const targetPort = overridePort || cdpPort
     state.connecting = true
     state.lastError = null
@@ -509,10 +636,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         state.connected = false
         state.connecting = false
         state.cdpSource = null
-        state.lastError = `未检测到可调试的 Chrome（端口 ${targetPort}）。可点「一键启动 Chrome」或打开 chrome://inspect/#remote-debugging。`
+        state.lastError = `未检测到可调试的 Chrome（端口 ${targetPort}）。可点「一键启动 Chrome」、加载主 Chrome 扩展或打开 chrome://inspect/#remote-debugging。`
         pushState()
         return { state: { ...state }, tabs: [] }
       }
+      cdp.useExtensionMode(false)
       cdp.setEndpoint(endpoint)
       state.connected = true
       state.connecting = false
@@ -546,6 +674,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         profileDir: chromeProfileDir,
         initialUrl: initialUrl || 'https://www.google.com'
       })
+      cdp.useExtensionMode(false)
       cdp.setEndpoint(endpoint)
       state.connected = true
       state.connecting = false
@@ -568,12 +697,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
-  async function ensureAttachedForAi(): Promise<void> {
+  async function ensureAttachedForAi(targetTabId?: string): Promise<void> {
     if (!cdp.isConnected) {
       const res = await connectChrome()
       if (!res.state.connected) {
         throw new Error(res.state.lastError || '尚未连接 Chrome，请先调用 chrome_connect 或在 Orca 小屏点击启动 Chrome')
       }
+    }
+    if (targetTabId && targetTabId !== state.activeTabId) {
+      await attachTabById(targetTabId)
+      return
     }
     if (!cdp.isAttached) {
       const list = await refreshTabs()
@@ -637,7 +770,27 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     recordAction('user', '交还给 AI', note || '已完成人工操作，AI 可继续执行')
   }
 
+  async function togglePipWindow(explicitOpen?: boolean): Promise<StageState> {
+    const want = typeof explicitOpen === 'boolean' ? explicitOpen : !pipManager.isOpen
+    if (want) {
+      if (!mcpBridge.listening) {
+        await mcpBridge.start(mcpPort)
+        state.mcpListening = true
+      }
+      await pipManager.open(mcpBridge.pipUiUrl)
+      recordAction('user', '弹出悬浮小窗', 'macOS 全局置顶画中画已打开')
+    } else {
+      pipManager.close()
+      recordAction('user', '关闭悬浮小窗', '已收回至 Orca 侧边小屏')
+    }
+    state.pipOpen = pipManager.isOpen
+    pushState()
+    return { ...state }
+  }
+
   async function handleMcpTool(name: string, args: Record<string, unknown>): Promise<unknown> {
+    const optTabId = typeof args.tabId === 'string' && args.tabId ? args.tabId : undefined
+
     switch (name) {
       case 'chrome_status':
         return { state: { ...state }, tabCount: tabs.length }
@@ -679,7 +832,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const navAction = String(args.action || 'goto')
         const url = typeof args.url === 'string' ? args.url : ''
         return await runAiAction('导航', url || navAction, true, async () => {
-          await ensureAttachedForAi()
+          await ensureAttachedForAi(optTabId)
           emitAiCursor(state.viewportWidth / 2, 24, 'navigate', url || navAction)
           if (navAction === 'back' || navAction === 'forward') {
             await cdp.history(navAction)
@@ -697,7 +850,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       case 'chrome_snapshot': {
         const maxElements = typeof args.maxElements === 'number' ? args.maxElements : 80
         return await runAiAction('读取页面快照', `最多 ${maxElements} 元素`, false, async () => {
-          await ensureAttachedForAi()
+          await ensureAttachedForAi(optTabId)
           const snap = await cdp.getPageSnapshot(maxElements)
           overlayElements = snap.elements
           if (state.overlayEnabled) {
@@ -713,7 +866,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
       case 'chrome_screenshot': {
         return await runAiAction('页面截屏', state.activeTitle || state.activeUrl, false, async () => {
-          await ensureAttachedForAi()
+          await ensureAttachedForAi(optTabId)
           const base64 = await cdp.captureScreenshotPng()
           const rich: McpRichContentResult = {
             __mcpContent: [
@@ -737,7 +890,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
         const detail = target.ref || target.selector || `(${target.x}, ${target.y})`
         return await runAiAction('点击', detail, true, async () => {
-          await ensureAttachedForAi()
+          await ensureAttachedForAi(optTabId)
           const pt = await cdp.resolveTargetPoint(target)
           emitAiCursor(pt.x, pt.y, 'click', `点击 ${pt.label}`, pt.box)
           await cdp.clickAt(pt.x, pt.y, args.doubleClick ? 2 : 1)
@@ -753,7 +906,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
         const detail = `${target.ref || target.selector || '当前焦点'} ← "${text.slice(0, 24)}"`
         return await runAiAction('输入文本', detail, true, async () => {
-          await ensureAttachedForAi()
+          await ensureAttachedForAi(optTabId)
           if (target.ref || target.selector) {
             const pt = await cdp.resolveTargetPoint(target)
             emitAiCursor(pt.x, pt.y, 'type', `输入 "${text.slice(0, 18)}"`, pt.box)
@@ -767,9 +920,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             )
           }
           await cdp.insertText(text)
-          if (args.submit) {
-            await cdp.pressNamedKey('Enter')
-          }
+          if (args.submit) await cdp.pressNamedKey('Enter')
           return { ok: true, typed: text.length }
         })
       }
@@ -777,7 +928,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       case 'chrome_press_key': {
         const key = String(args.key || 'Enter')
         return await runAiAction('按键', key, true, async () => {
-          await ensureAttachedForAi()
+          await ensureAttachedForAi(optTabId)
           await cdp.pressNamedKey(key)
           return { ok: true, key }
         })
@@ -787,7 +938,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const deltaY = typeof args.deltaY === 'number' ? args.deltaY : 480
         const deltaX = typeof args.deltaX === 'number' ? args.deltaX : 0
         return await runAiAction('滚动页面', `dy=${deltaY}`, true, async () => {
-          await ensureAttachedForAi()
+          await ensureAttachedForAi(optTabId)
           const cx = Math.round(state.viewportWidth / 2)
           const cy = Math.round(state.viewportHeight / 2)
           emitAiCursor(cx, cy, 'scroll', deltaY >= 0 ? '向下滚动' : '向上滚动')
@@ -801,7 +952,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const text = typeof args.text === 'string' ? args.text : ''
         const selector = typeof args.selector === 'string' ? args.selector : ''
         return await runAiAction('等待条件', text || selector || `${timeoutMs}ms`, false, async () => {
-          await ensureAttachedForAi()
+          await ensureAttachedForAi(optTabId)
           if (!text && !selector) {
             await new Promise((r) => setTimeout(r, timeoutMs))
             return { ok: true, waitedMs: timeoutMs }
@@ -823,7 +974,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       case 'chrome_eval': {
         const expression = String(args.expression || '')
         return await runAiAction('执行 JS', expression.slice(0, 48), true, async () => {
-          await ensureAttachedForAi()
+          await ensureAttachedForAi(optTabId)
           const value = await cdp.evalJs(expression)
           return { ok: true, value }
         })
@@ -834,7 +985,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           ? args.device
           : 'auto') as DevicePreset
         return await runAiAction('切换视口', device, true, async () => {
-          await ensureAttachedForAi()
+          await ensureAttachedForAi(optTabId)
           const vp = await cdp.setDevicePreset(device)
           state.devicePreset = device
           state.viewportWidth = vp.width
@@ -848,9 +999,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const x = Number(args.x || 0)
         const y = Number(args.y || 0)
         return await runAiAction('检查元素', `(${x}, ${y})`, false, async () => {
-          await ensureAttachedForAi()
+          await ensureAttachedForAi(optTabId)
           return { element: await cdp.inspectAt(x, y) }
         })
+      }
+
+      case 'chrome_open_pip': {
+        const open = typeof args.open === 'boolean' ? args.open : true
+        const next = await togglePipWindow(open)
+        return { ok: true, pipOpen: next.pipOpen, pipSupported: next.pipSupported }
       }
 
       case 'chrome_request_human': {
@@ -904,6 +1061,50 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     listTools: () => MCP_TOOLS,
     callTool: handleMcpTool,
     getStatus: () => ({ ...state }),
+    onExtensionSocket: (ws) => extBridge.attachSocket(ws),
+    onPipSocket: (ws) => {
+      pipClients.add(ws)
+      ws.sendJson({ type: 'state', state: { ...state } })
+      if (lastFrame) ws.sendJson({ type: 'frame', frame: lastFrame })
+      ws.onMessage(async (raw) => {
+        try {
+          const m = JSON.parse(raw) as Record<string, unknown>
+          if (m.type === 'mouse' && m.event) {
+            await cdp.dispatchMouse(m.event as Parameters<CdpPageClient['dispatchMouse']>[0])
+          } else if (m.type === 'wheel' && m.event) {
+            const ev = m.event as { x: number; y: number; deltaX: number; deltaY: number }
+            await cdp.dispatchWheel(ev.x, ev.y, ev.deltaX, ev.deltaY)
+          } else if (m.type === 'insertText' && typeof m.text === 'string') {
+            await cdp.insertText(m.text)
+          } else if (m.type === 'key' && typeof m.key === 'string') {
+            await cdp.pressNamedKey(m.key)
+          } else if (m.type === 'setPaused') {
+            state.aiPaused = Boolean(m.paused)
+            if (!state.aiPaused) state.humanRequestReason = null
+            state.aiStatusText = state.aiPaused ? '人工接管中' : '待命中'
+            pushState()
+          } else if (m.type === 'resolveHuman') {
+            resolvePendingHuman('在悬浮小窗点击交还给 AI')
+          } else if (m.type === 'setUiMode' && (m.mode === 'codex' || m.mode === 'pro')) {
+            state.uiMode = m.mode
+            await orca.storage.set(STORAGE_UI_MODE, state.uiMode).catch(() => {})
+            pushState()
+          } else if (m.type === 'setOverlay') {
+            state.overlayEnabled = Boolean(m.enabled)
+            if (state.overlayEnabled && cdp.isAttached) {
+              const snap = await cdp.takeSnapshot().catch(() => null)
+              if (snap) overlayElements = snap.elements
+            } else if (!state.overlayEnabled) {
+              overlayElements = []
+            }
+            pushState()
+          }
+        } catch {
+          // ignore invalid pip message
+        }
+      })
+      ws.onClose(() => pipClients.delete(ws))
+    },
     onLog: (msg) => orca.log(msg)
   })
 
@@ -1034,9 +1235,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.panels.handle('stage.insertText', async ({ text }) => {
     await cdp.insertText(text)
-    if (state.recording && text) {
-      appendRecordedStep({ kind: 'type', text })
-    }
+    if (state.recording && text) appendRecordedStep({ kind: 'type', text })
     return { ok: true }
   })
 
@@ -1078,6 +1277,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { state: { ...state } }
   })
 
+  orca.panels.handle('stage.setUiMode', async ({ mode }) => {
+    state.uiMode = mode
+    await orca.storage.set(STORAGE_UI_MODE, mode).catch(() => {})
+    pushState()
+    return { state: { ...state } }
+  })
+
+  orca.panels.handle('stage.togglePip', async (input) => ({
+    state: await togglePipWindow(input?.open)
+  }))
+
   orca.panels.handle('stage.setOverlay', async ({ enabled }) => {
     state.overlayEnabled = enabled
     let elements: SnapshotElement[] = []
@@ -1095,23 +1305,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { state: { ...state }, elements }
   })
 
-  orca.panels.handle('stage.refreshOverlay', async () => {
-    const elements = await syncOverlayIfEnabled()
-    return { elements }
-  })
+  orca.panels.handle('stage.refreshOverlay', async () => ({ elements: await syncOverlayIfEnabled() }))
 
-  orca.panels.handle('stage.inspectAt', async ({ x, y }) => {
-    const element = await cdp.inspectAt(x, y)
-    return { element }
-  })
+  orca.panels.handle('stage.inspectAt', async ({ x, y }) => ({ element: await cdp.inspectAt(x, y) }))
 
-  orca.panels.handle('stage.screenshot', async () => {
-    const dataBase64 = await cdp.captureScreenshotPng()
-    return {
-      dataBase64,
-      filename: `chrome-stage-${new Date().toISOString().replace(/[:.]/g, '-')}.png`
-    }
-  })
+  orca.panels.handle('stage.screenshot', async () => ({
+    dataBase64: await cdp.captureScreenshotPng(),
+    filename: `chrome-stage-${new Date().toISOString().replace(/[:.]/g, '-')}.png`
+  }))
 
   orca.panels.handle('stage.clearLogs', async ({ target }) => {
     if (target === 'actions' || target === 'all') actions = []
@@ -1148,21 +1349,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       `- **页面**：${state.activeTitle || '(无标题)'} — ${state.activeUrl || '(未打开)'}`,
       `- **视口 / 设备**：${state.viewportWidth}×${state.viewportHeight} (${state.devicePreset}) · ${state.browserVersion || 'Chrome'}`
     ]
-    if (input?.inspectedSelector) {
-      lines.push(`- **当前检查元素**：\`${input.inspectedSelector}\``)
-    }
+    if (input?.inspectedSelector) lines.push(`- **当前检查元素**：\`${input.inspectedSelector}\``)
     const errConsole = consoleLogs.filter((c) => c.level === 'error' || c.level === 'warning').slice(0, 12)
     lines.push(``, `### Console 异常 (${errConsole.length})`)
-    if (errConsole.length === 0) {
-      lines.push(`- 无 Console 报错`)
-    } else {
-      for (const c of errConsole) lines.push(`- [${c.level.toUpperCase()}] ${c.text}`)
-    }
+    if (errConsole.length === 0) lines.push(`- 无 Console 报错`)
+    else for (const c of errConsole) lines.push(`- [${c.level.toUpperCase()}] ${c.text}`)
     const errNet = networkErrors.slice(0, 12)
     lines.push(``, `### Network 失败请求 (${errNet.length})`)
-    if (errNet.length === 0) {
-      lines.push(`- 无失败网络请求`)
-    } else {
+    if (errNet.length === 0) lines.push(`- 无失败网络请求`)
+    else {
       for (const n of errNet) {
         lines.push(`- \`${n.method} ${n.status}\` ${n.url} — ${n.reason}${n.durationMs ? ` (${n.durationMs}ms)` : ''}`)
       }
@@ -1264,7 +1459,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.commands.register('chrome-live-stage.toggleConnect', async () => {
     const res = await connectChrome()
     return res.state.connected
-      ? `已连接 ${res.state.browserVersion} (:${res.state.cdpPort})`
+      ? `已连接 ${res.state.browserVersion}`
       : res.state.lastError || '未找到可调试的 Chrome'
   })
 
@@ -1298,9 +1493,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       cdpPort = next.cdpPort
       state.cdpPort = cdpPort
     }
-    if (typeof next.chromeProfileDir === 'string') {
-      chromeProfileDir = next.chromeProfileDir
-    }
+    if (typeof next.chromeProfileDir === 'string') chromeProfileDir = next.chromeProfileDir
     if (next.streamPreset === 'lite' || next.streamPreset === 'balanced' || next.streamPreset === 'sharp') {
       streamPreset = next.streamPreset
       state.streamPreset = streamPreset
@@ -1328,6 +1521,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       pendingHumanResolver({ resumedByUser: false, note: 'worker deactivated' })
       pendingHumanResolver = null
     }
+    pipManager.close()
+    for (const c of pipClients) c.close()
+    pipClients.clear()
+    extBridge.close()
     cdp.disconnectAll()
     await mcpBridge.stop()
   }

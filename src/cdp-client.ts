@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import type { ChromeExtensionBridge } from './extension-bridge'
 import type {
   ChromeTabInfo,
   ConsoleLogEntry,
@@ -209,16 +210,31 @@ export class CdpPageClient {
   private lastSnapshotRefs = new Map<string, SnapshotElement>()
   private activeEndpoint: CdpEndpoint | null = null
   private activeTabId: string | null = null
+  private extBridge: ChromeExtensionBridge | null = null
+  private usingExtension = false
 
   constructor(callbacks: CdpClientCallbacks) {
     this.callbacks = callbacks
   }
 
+  setExtensionBridge(bridge: ChromeExtensionBridge | null): void {
+    this.extBridge = bridge
+  }
+
+  useExtensionMode(enabled: boolean): void {
+    this.usingExtension = enabled && Boolean(this.extBridge?.connected)
+  }
+
+  get isUsingExtension(): boolean {
+    return this.usingExtension && Boolean(this.extBridge?.connected)
+  }
+
   get isConnected(): boolean {
-    return this.activeEndpoint !== null
+    return this.isUsingExtension || this.activeEndpoint !== null
   }
 
   get isAttached(): boolean {
+    if (this.isUsingExtension) return this.activeTabId !== null
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN
   }
 
@@ -251,6 +267,9 @@ export class CdpPageClient {
   }
 
   async listTabs(): Promise<ChromeTabInfo[]> {
+    if (this.isUsingExtension && this.extBridge) {
+      return await this.extBridge.listTabs()
+    }
     if (!this.activeEndpoint) return []
     const res = await fetch(`http://127.0.0.1:${this.activeEndpoint.port}/json/list`)
     if (!res.ok) throw new Error(`读取标签页列表失败 (${res.status})`)
@@ -273,6 +292,9 @@ export class CdpPageClient {
   }
 
   async createTab(url = 'about:blank'): Promise<ChromeTabInfo> {
+    if (this.isUsingExtension && this.extBridge) {
+      return await this.extBridge.createTab(url)
+    }
     if (!this.activeEndpoint) throw new Error('尚未连接 Chrome')
     const targetUrl = encodeURIComponent(url)
     const res = await fetch(`http://127.0.0.1:${this.activeEndpoint.port}/json/new?${targetUrl}`, {
@@ -293,6 +315,11 @@ export class CdpPageClient {
   }
 
   async closeTab(tabId: string): Promise<void> {
+    if (this.isUsingExtension && this.extBridge) {
+      await this.extBridge.closeTab(tabId)
+      if (this.activeTabId === tabId) this.detach()
+      return
+    }
     if (!this.activeEndpoint) throw new Error('尚未连接 Chrome')
     await fetch(`http://127.0.0.1:${this.activeEndpoint.port}/json/close/${encodeURIComponent(tabId)}`)
     if (this.activeTabId === tabId) {
@@ -303,42 +330,48 @@ export class CdpPageClient {
   async attachToTab(tab: ChromeTabInfo, preset: StreamPreset = this.preset): Promise<void> {
     this.detach()
     this.preset = preset
-    if (!tab.webSocketDebuggerUrl) {
-      throw new Error('该标签页未提供 WebSocket 调试地址，可能已被其他 DevTools 占用')
+
+    if (this.isUsingExtension && this.extBridge) {
+      await this.extBridge.attachTab(tab.id)
+      this.activeTabId = tab.id
+    } else {
+      if (!tab.webSocketDebuggerUrl) {
+        throw new Error('该标签页未提供 WebSocket 调试地址，可能已被其他 DevTools 占用')
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(tab.webSocketDebuggerUrl!)
+        const timer = setTimeout(() => {
+          ws.close()
+          reject(new Error('连接 Chrome 标签页 WebSocket 超时'))
+        }, 6000)
+
+        ws.addEventListener('open', () => {
+          clearTimeout(timer)
+          this.ws = ws
+          this.activeTabId = tab.id
+          resolve()
+        })
+
+        ws.addEventListener('error', () => {
+          clearTimeout(timer)
+          reject(new Error('无法建立 Chrome CDP WebSocket 连接'))
+        })
+
+        ws.addEventListener('message', (ev) => {
+          this.handleMessage(String(ev.data))
+        })
+
+        ws.addEventListener('close', () => {
+          if (this.ws === ws) {
+            this.ws = null
+            this.streaming = false
+            this.rejectAllPending(new Error('Chrome 标签页连接已断开'))
+            this.callbacks.onDisconnected('tab_closed')
+          }
+        })
+      })
     }
-
-    await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(tab.webSocketDebuggerUrl!)
-      const timer = setTimeout(() => {
-        ws.close()
-        reject(new Error('连接 Chrome 标签页 WebSocket 超时'))
-      }, 6000)
-
-      ws.addEventListener('open', () => {
-        clearTimeout(timer)
-        this.ws = ws
-        this.activeTabId = tab.id
-        resolve()
-      })
-
-      ws.addEventListener('error', () => {
-        clearTimeout(timer)
-        reject(new Error('无法建立 Chrome CDP WebSocket 连接'))
-      })
-
-      ws.addEventListener('message', (ev) => {
-        this.handleMessage(String(ev.data))
-      })
-
-      ws.addEventListener('close', () => {
-        if (this.ws === ws) {
-          this.ws = null
-          this.streaming = false
-          this.rejectAllPending(new Error('Chrome 标签页连接已断开'))
-          this.callbacks.onDisconnected('tab_closed')
-        }
-      })
-    })
 
     await Promise.allSettled([
       this.send('Page.enable'),
@@ -356,9 +389,13 @@ export class CdpPageClient {
 
   detach(): void {
     this.streaming = false
+    const wasExt = this.isUsingExtension
     this.activeTabId = null
     this.frameTimestamps = []
     this.requestMeta.clear()
+    if (wasExt && this.extBridge) {
+      void this.extBridge.detachTab()
+    }
     if (this.ws) {
       const old = this.ws
       this.ws = null
@@ -373,7 +410,12 @@ export class CdpPageClient {
 
   disconnectAll(): void {
     this.detach()
+    this.usingExtension = false
     this.activeEndpoint = null
+  }
+
+  handleExternalCdpEvent(method: string, params: Record<string, unknown>): void {
+    this.dispatchCdpEvent(method, params)
   }
 
   async setDevicePreset(device: DevicePreset): Promise<{ width: number; height: number }> {
@@ -444,6 +486,9 @@ export class CdpPageClient {
   }
 
   async send(method: string, params?: Record<string, unknown>, timeoutMs = 15_000): Promise<unknown> {
+    if (this.isUsingExtension && this.extBridge) {
+      return await this.extBridge.sendCdp(this.activeTabId, method, params)
+    }
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error('未连接到 Chrome 标签页')
     }
@@ -774,9 +819,11 @@ export class CdpPageClient {
     }
 
     if (!msg.method) return
-    const p = msg.params || {}
+    this.dispatchCdpEvent(msg.method, msg.params || {})
+  }
 
-    if (msg.method === 'Page.screencastFrame') {
+  private dispatchCdpEvent(method: string, p: Record<string, unknown>): void {
+    if (method === 'Page.screencastFrame') {
       const sessionId = Number(p.sessionId)
       const data = String(p.data || '')
       const meta = (p.metadata || {}) as { deviceWidth?: number; deviceHeight?: number }
@@ -802,7 +849,7 @@ export class CdpPageClient {
       return
     }
 
-    if (msg.method === 'Page.frameNavigated') {
+    if (method === 'Page.frameNavigated') {
       const frame = p.frame as { parentId?: string; url?: string } | undefined
       if (frame && !frame.parentId && frame.url) {
         this.callbacks.onNavigation(frame.url, '')
@@ -810,7 +857,7 @@ export class CdpPageClient {
       return
     }
 
-    if (msg.method === 'Runtime.consoleAPICalled') {
+    if (method === 'Runtime.consoleAPICalled') {
       const type = String(p.type || 'log')
       const args = (p.args as { value?: unknown; description?: string }[] | undefined) || []
       const text = args
@@ -831,7 +878,7 @@ export class CdpPageClient {
       return
     }
 
-    if (msg.method === 'Runtime.exceptionThrown') {
+    if (method === 'Runtime.exceptionThrown') {
       const details = (p.exceptionDetails || {}) as {
         text?: string
         exception?: { description?: string }
@@ -841,7 +888,7 @@ export class CdpPageClient {
       return
     }
 
-    if (msg.method === 'Network.requestWillBeSent') {
+    if (method === 'Network.requestWillBeSent') {
       const reqId = String(p.requestId || '')
       const req = (p.request || {}) as { method?: string; url?: string }
       if (reqId && req.url) {
@@ -854,7 +901,7 @@ export class CdpPageClient {
       return
     }
 
-    if (msg.method === 'Network.responseReceived') {
+    if (method === 'Network.responseReceived') {
       const reqId = String(p.requestId || '')
       const resp = (p.response || {}) as { status?: number; statusText?: string; url?: string }
       if (typeof resp.status === 'number' && resp.status >= 400) {
@@ -873,7 +920,7 @@ export class CdpPageClient {
       return
     }
 
-    if (msg.method === 'Network.loadingFailed') {
+    if (method === 'Network.loadingFailed') {
       const reqId = String(p.requestId || '')
       const meta = this.requestMeta.get(reqId)
       const reason = String(p.errorText || 'Network error')

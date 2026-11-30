@@ -1,9 +1,14 @@
+import crypto from 'node:crypto'
+import net from 'node:net'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
+import { ChromeExtensionBridge } from './extension-bridge'
 import { LocalMcpBridge } from './mcp-server'
+import { renderPipHtml } from './pip-window'
 import * as worker from './worker'
+import type { SimpleWsClient } from './ws-server'
 
-describe('chrome-live-stage v0.2 worker & MCP bridge', () => {
-  test('returns initial v0.2 state and toggles human takeover + resolveHumanRequest', async () => {
+describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
+  test('returns initial v0.3 state, switches codex/pro uiMode, and handles human handoff', async () => {
     const host = mockHost({
       capabilities: ['storage:own', 'settings:own', 'notifications:show'],
       settings: {
@@ -28,6 +33,16 @@ describe('chrome-live-stage v0.2 worker & MCP bridge', () => {
     assert.equal(initial.state.devicePreset, 'auto')
     assert.equal(initial.state.recording, false)
     assert.equal(initial.state.overlayEnabled, false)
+    assert.equal(initial.state.uiMode, 'codex')
+    assert.equal(initial.state.extensionConnected, false)
+    assert.equal(initial.state.pipOpen, false)
+    assert.ok(typeof initial.state.extensionPath === 'string' && initial.state.extensionPath.includes('chrome-extension'))
+
+    const proMode = await w.request('stage.setUiMode', { mode: 'pro' })
+    assert.equal(proMode.state.uiMode, 'pro')
+
+    const codexMode = await w.request('stage.setUiMode', { mode: 'codex' })
+    assert.equal(codexMode.state.uiMode, 'codex')
 
     const paused = await w.request('stage.setPaused', { paused: true })
     assert.equal(paused.state.aiPaused, true)
@@ -58,9 +73,9 @@ describe('chrome-live-stage v0.2 worker & MCP bridge', () => {
       { id: '2', kind: 'click', selector: '#submit', timestamp: 2 },
       { id: '3', kind: 'type', text: 'hello', timestamp: 3 }
     ])
-    assert.ok(script.includes("page.goto(\"https://example.com\")"))
-    assert.ok(script.includes("page.locator(\"#submit\")"))
-    assert.ok(script.includes("insertText(\"hello\")"))
+    assert.ok(script.includes('page.goto("https://example.com")'))
+    assert.ok(script.includes('page.locator("#submit")'))
+    assert.ok(script.includes('insertText("hello")'))
 
     const exported = await w.request('stage.recordExport', {
       id: saved.macros[0].id,
@@ -88,7 +103,80 @@ describe('chrome-live-stage v0.2 worker & MCP bridge', () => {
     await w.deactivate()
   })
 
-  test('LocalMcpBridge exposes 18 tools and supports rich image MCP content', async () => {
+  test('ChromeExtensionBridge handles hello, listTabs RPC, and CDP events', async () => {
+    let connectedVersion = ''
+    let receivedEvent = ''
+    const sentPayloads: Record<string, unknown>[] = []
+    let msgHandler: ((raw: string) => void) | null = null
+    let closeHandler: (() => void) | null = null
+
+    const fakeWs = {
+      open: true,
+      sendJson: (obj: unknown) => {
+        const payload = obj as Record<string, unknown>
+        sentPayloads.push(payload)
+        if (payload.action === 'listTabs') {
+          msgHandler?.(
+            JSON.stringify({
+              type: 'reply',
+              reqId: payload.reqId,
+              ok: true,
+              result: {
+                tabs: [{ id: '101', title: 'Main Tab', url: 'https://example.com' }]
+              }
+            })
+          )
+        }
+      },
+      onMessage: (cb: (raw: string) => void) => {
+        msgHandler = cb
+      },
+      onClose: (cb: () => void) => {
+        closeHandler = cb
+      },
+      close: () => {
+        fakeWs.open = false
+        closeHandler?.()
+      }
+    } as unknown as SimpleWsClient
+
+    const bridge = new ChromeExtensionBridge({
+      onConnected: (info) => {
+        connectedVersion = info.browserVersion
+      },
+      onDisconnected: () => {},
+      onTabsChanged: () => {},
+      onFocusTab: () => {},
+      onCdpEvent: (_tabId, method) => {
+        receivedEvent = method
+      },
+      onTabDetached: () => {}
+    })
+
+    bridge.attachSocket(fakeWs)
+    msgHandler?.(JSON.stringify({ type: 'hello', browserVersion: 'Chrome/149 MV3', tabs: [] }))
+    assert.equal(connectedVersion, 'Chrome/149 MV3')
+
+    const tabs = await bridge.listTabs()
+    assert.equal(tabs.length, 1)
+    assert.equal(tabs[0].id, '101')
+
+    msgHandler?.(JSON.stringify({ type: 'cdp_event', tabId: '101', method: 'Page.screencastFrame', params: {} }))
+    assert.equal(receivedEvent, 'Page.screencastFrame')
+
+    bridge.close()
+    assert.equal(bridge.connected, false)
+  })
+
+  test('renderPipHtml embeds WebSocket pip endpoint and takeover controls', () => {
+    const html = renderPipHtml(19222)
+    assert.ok(html.includes('ws://127.0.0.1:19222/pip'))
+    assert.ok(html.includes('pip-shell'))
+    assert.ok(html.includes('btnAction'))
+  })
+
+  test('LocalMcpBridge exposes 19 tools, multi-tab tabId, /pip-ui and WS upgrade', async () => {
+    const wsUpgrades: string[] = []
     const bridge = new LocalMcpBridge({
       listTools: () => worker.MCP_TOOLS,
       callTool: async (name) => {
@@ -103,15 +191,23 @@ describe('chrome-live-stage v0.2 worker & MCP bridge', () => {
         return { ok: true }
       },
       getStatus: () => ({ connected: false }),
+      onExtensionSocket: (ws) => {
+        wsUpgrades.push(ws.path)
+        ws.close()
+      },
       onLog: () => {}
     })
 
     const list = await bridge.handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
-    const tools = (list.result as { tools: { name: string }[] }).tools
-    assert.equal(tools.length, 18)
+    const tools = (list.result as { tools: { name: string; inputSchema?: { properties?: Record<string, unknown> } }[] })
+      .tools
+    assert.equal(tools.length, 19)
     assert.ok(tools.some((t) => t.name === 'chrome_request_human'))
     assert.ok(tools.some((t) => t.name === 'chrome_set_viewport'))
     assert.ok(tools.some((t) => t.name === 'chrome_screenshot'))
+    assert.ok(tools.some((t) => t.name === 'chrome_open_pip'))
+    const navTool = tools.find((t) => t.name === 'chrome_navigate')
+    assert.ok(Boolean(navTool?.inputSchema?.properties?.tabId))
 
     const shot = await bridge.handleRpc({
       jsonrpc: '2.0',
@@ -122,5 +218,36 @@ describe('chrome-live-stage v0.2 worker & MCP bridge', () => {
     const content = (shot.result as { content: { type: string }[] }).content
     assert.equal(content[0].type, 'image')
     assert.equal(content[1].type, 'text')
+
+    const testPort = 29451
+    await bridge.start(testPort)
+    try {
+      const pipRes = await fetch(`http://127.0.0.1:${testPort}/pip-ui`)
+      assert.equal(pipRes.status, 200)
+      const pipBody = await pipRes.text()
+      assert.ok(pipBody.includes('Chrome Live Stage'))
+
+      const key = crypto.randomBytes(16).toString('base64')
+      const upgradeStatus = await new Promise<string>((resolve, reject) => {
+        const sock = net.createConnection({ host: '127.0.0.1', port: testPort }, () => {
+          sock.write(
+            `GET /ext HTTP/1.1\r\nHost: 127.0.0.1:${testPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+          )
+        })
+        let buf = ''
+        sock.on('data', (chunk) => {
+          buf += chunk.toString('utf8')
+          if (buf.includes('\r\n\r\n')) {
+            sock.destroy()
+            resolve(buf.split('\r\n')[0])
+          }
+        })
+        sock.on('error', reject)
+      })
+      assert.ok(upgradeStatus.includes('101 Switching Protocols'))
+      assert.ok(wsUpgrades.includes('/ext'))
+    } finally {
+      await bridge.stop()
+    }
   })
 })

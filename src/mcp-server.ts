@@ -1,4 +1,7 @@
 import http from 'node:http'
+import type net from 'node:net'
+import { renderPipHtml } from './pip-window'
+import { acceptWebSocketUpgrade, type SimpleWsClient } from './ws-server'
 
 export interface McpToolDef {
   name: string
@@ -17,6 +20,8 @@ export interface McpBridgeHandlers {
   listTools: () => McpToolDef[]
   callTool: (name: string, args: Record<string, unknown>) => Promise<unknown>
   getStatus: () => unknown
+  onExtensionSocket?: (client: SimpleWsClient) => void
+  onPipSocket?: (client: SimpleWsClient) => void
   onLog: (msg: string) => void
 }
 
@@ -81,6 +86,10 @@ export class LocalMcpBridge {
     return `http://127.0.0.1:${this.port}/mcp`
   }
 
+  get pipUiUrl(): string {
+    return `http://127.0.0.1:${this.port}/pip-ui`
+  }
+
   async start(port: number): Promise<void> {
     if (this.server && this.port === port && this.server.listening) return
     await this.stop()
@@ -93,10 +102,18 @@ export class LocalMcpBridge {
         return sendJson(res, 200, { ok: true, status: this.handlers.getStatus() })
       }
 
+      if (req.method === 'GET' && reqUrl.pathname === '/pip-ui') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store'
+        })
+        return res.end(renderPipHtml(this.port))
+      }
+
       if (req.method === 'GET' && reqUrl.pathname === '/mcp') {
         return sendJson(res, 200, {
           name: 'chrome-live-stage',
-          version: '0.2.0',
+          version: '0.3.0',
           protocol: 'mcp-streamable-http',
           status: 'ready'
         })
@@ -131,11 +148,27 @@ export class LocalMcpBridge {
       sendJson(res, 404, { error: 'Not Found' })
     })
 
+    server.on('upgrade', (req, socket) => {
+      const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${this.port}`)
+      if (reqUrl.pathname === '/ext' && this.handlers.onExtensionSocket) {
+        const ws = acceptWebSocketUpgrade(req, socket as net.Socket, '/ext')
+        if (ws) this.handlers.onExtensionSocket(ws)
+        return
+      }
+      if (reqUrl.pathname === '/pip' && this.handlers.onPipSocket) {
+        const ws = acceptWebSocketUpgrade(req, socket as net.Socket, '/pip')
+        if (ws) this.handlers.onPipSocket(ws)
+        return
+      }
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n')
+      socket.destroy()
+    })
+
     await new Promise<void>((resolve, reject) => {
       server.once('error', (err) => reject(err))
       server.listen(port, '127.0.0.1', () => {
         this.server = server
-        this.handlers.onLog(`MCP bridge v0.2 listening on http://127.0.0.1:${port}/mcp`)
+        this.handlers.onLog(`MCP + WS bridge v0.3 listening on http://127.0.0.1:${port}`)
         resolve()
       })
     })
@@ -160,7 +193,7 @@ export class LocalMcpBridge {
           result: {
             protocolVersion: '2025-03-26',
             capabilities: { tools: {} },
-            serverInfo: { name: 'chrome-live-stage', version: '0.2.0' }
+            serverInfo: { name: 'chrome-live-stage', version: '0.3.0' }
           }
         }
       }

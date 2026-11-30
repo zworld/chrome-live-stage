@@ -1,7 +1,8 @@
-// Shared contract between Chrome Live Stage worker and HTML panel (v0.2).
+// Shared contract between Chrome Live Stage worker and HTML panel (v0.3).
 
 export type StreamPreset = 'lite' | 'balanced' | 'sharp'
 export type DevicePreset = 'auto' | 'desktop' | 'tablet' | 'mobile'
+export type UiMode = 'codex' | 'pro'
 
 export interface ChromeTabInfo {
   id: string
@@ -16,10 +17,15 @@ export interface StageState {
   connected: boolean
   connecting: boolean
   cdpPort: number
-  cdpSource: 'port' | 'active-port' | 'launched' | null
+  cdpSource: 'extension' | 'port' | 'active-port' | 'launched' | null
+  extensionConnected: boolean
+  extensionPath: string
   browserVersion: string | null
   mcpUrl: string
   mcpListening: boolean
+  pipOpen: boolean
+  pipSupported: boolean
+  uiMode: UiMode
   activeTabId: string | null
   activeUrl: string
   activeTitle: string
@@ -192,6 +198,8 @@ declare module 'orca' {
     'stage.resolveHumanRequest': { input?: { note?: string }; output: { state: StageState } }
     'stage.setPreset': { input: { preset: StreamPreset }; output: { state: StageState } }
     'stage.setDevice': { input: { device: DevicePreset }; output: { state: StageState } }
+    'stage.setUiMode': { input: { mode: UiMode }; output: { state: StageState } }
+    'stage.togglePip': { input?: { open?: boolean }; output: { state: StageState } }
     'stage.setOverlay': { input: { enabled: boolean }; output: { state: StageState; elements: SnapshotElement[] } }
     'stage.refreshOverlay': { input?: undefined; output: { elements: SnapshotElement[] } }
     'stage.inspectAt': { input: { x: number; y: number }; output: { element: InspectResult | null } }

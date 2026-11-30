@@ -20,6 +20,14 @@ const $ = <T extends HTMLElement>(id: string): T => {
   return el as T
 }
 
+const appRoot = $<HTMLDivElement>('appRoot')
+const codexStatusPill = $<HTMLDivElement>('codexStatusPill')
+const codexStatusText = $<HTMLSpanElement>('codexStatusText')
+const codexTitle = $<HTMLSpanElement>('codexTitle')
+const btnCodexPip = $<HTMLButtonElement>('btnCodexPip')
+const btnToPro = $<HTMLButtonElement>('btnToPro')
+const btnToCodex = $<HTMLButtonElement>('btnToCodex')
+
 const statusPill = $<HTMLDivElement>('statusPill')
 const statusText = $<HTMLSpanElement>('statusText')
 const tabSelect = $<HTMLSelectElement>('tabSelect')
@@ -27,6 +35,7 @@ const btnNewTab = $<HTMLButtonElement>('btnNewTab')
 const btnCloseTab = $<HTMLButtonElement>('btnCloseTab')
 const btnTakeover = $<HTMLButtonElement>('btnTakeover')
 const btnOverlay = $<HTMLButtonElement>('btnOverlay')
+const btnPip = $<HTMLButtonElement>('btnPip')
 const btnGrid = $<HTMLButtonElement>('btnGrid')
 const btnRecord = $<HTMLButtonElement>('btnRecord')
 const btnPrivacy = $<HTMLButtonElement>('btnPrivacy')
@@ -39,11 +48,12 @@ const urlInput = $<HTMLInputElement>('urlInput')
 const btnInspect = $<HTMLButtonElement>('btnInspect')
 const btnShot = $<HTMLButtonElement>('btnShot')
 const btnConn = $<HTMLButtonElement>('btnConn')
+
 const stageWrap = $<HTMLDivElement>('stageWrap')
 const handoffBar = $<HTMLDivElement>('handoffBar')
 const handoffText = $<HTMLDivElement>('handoffText')
 const btnResumeAi = $<HTMLButtonElement>('btnResumeAi')
-const floatingBanner = $<HTMLDivElement>('floatingBanner')
+const frameRing = $<HTMLDivElement>('frameRing')
 const viewportBox = $<HTMLDivElement>('viewportBox')
 const viewportImg = $<HTMLImageElement>('viewportImg')
 const stageCaption = $<HTMLDivElement>('stageCaption')
@@ -54,6 +64,13 @@ const aiCursor = $<HTMLDivElement>('aiCursor')
 const aiCursorLabel = $<HTMLDivElement>('aiCursorLabel')
 const aiRipple = $<HTMLDivElement>('aiRipple')
 const imeSink = $<HTMLInputElement>('imeSink')
+
+const codexPill = $<HTMLDivElement>('codexPill')
+const cpDot = $<HTMLSpanElement>('cpDot')
+const cpText = $<HTMLSpanElement>('cpText')
+const cpBtnOverlay = $<HTMLButtonElement>('cpBtnOverlay')
+const cpBtnTakeover = $<HTMLButtonElement>('cpBtnTakeover')
+
 const tabGridWrap = $<HTMLDivElement>('tabGridWrap')
 const tabGridTitle = $<HTMLSpanElement>('tabGridTitle')
 const tabGrid = $<HTMLDivElement>('tabGrid')
@@ -63,6 +80,7 @@ const emptyState = $<HTMLDivElement>('emptyState')
 const errorBanner = $<HTMLDivElement>('errorBanner')
 const btnLaunchChrome = $<HTMLButtonElement>('btnLaunchChrome')
 const btnConnectExisting = $<HTMLButtonElement>('btnConnectExisting')
+const btnCopyExtPath = $<HTMLButtonElement>('btnCopyExtPath')
 const drawer = $<HTMLDivElement>('drawer')
 const drawerBody = $<HTMLDivElement>('drawerBody')
 const consoleBadge = $<HTMLSpanElement>('consoleBadge')
@@ -95,7 +113,7 @@ function showToast(msg: string): void {
   toastEl.textContent = msg
   toastEl.classList.add('show')
   if (toastTimer) clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2000)
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200)
 }
 
 function formatTime(ts: number): string {
@@ -114,15 +132,27 @@ function escapeHtml(raw: string): string {
 
 function renderState(s: StageState): void {
   currentState = s
-  statusPill.className = `status-pill ${s.connected ? 'connected' : s.connecting ? 'connecting' : ''}`
-  const compact = window.innerWidth < 310
-  statusText.textContent = s.connecting
+  appRoot.className = `app ${s.uiMode === 'codex' ? 'mode-codex' : 'mode-pro'}`
+
+  const statusCls = `status-pill ${s.connected ? 'connected' : s.connecting ? 'connecting' : ''}`
+  const compact = window.innerWidth < 330
+  const connLabel = s.connecting
     ? '连接中…'
     : s.connected
-      ? compact
-        ? `:${s.cdpPort}`
-        : `Chrome :${s.cdpPort}`
+      ? s.cdpSource === 'extension'
+        ? compact
+          ? '主扩展'
+          : '主Chrome扩展'
+        : compact
+          ? `:${s.cdpPort}`
+          : `Chrome :${s.cdpPort}`
       : '未连接'
+
+  statusPill.className = statusCls
+  statusText.textContent = connLabel
+  codexStatusPill.className = statusCls
+  codexStatusText.textContent = connLabel
+  codexTitle.textContent = s.activeTitle || s.activeUrl || 'Chrome Live Stage'
 
   const enabled = s.connected && Boolean(s.activeTabId)
   tabSelect.disabled = !s.connected
@@ -138,10 +168,17 @@ function renderState(s: StageState): void {
   urlInput.disabled = !enabled
   btnInspect.disabled = !enabled
   btnShot.disabled = !enabled
+  btnPip.disabled = !s.pipSupported
+  btnCodexPip.disabled = !s.pipSupported
+  btnPip.classList.toggle('active', s.pipOpen)
+  btnCodexPip.classList.toggle('active', s.pipOpen)
+  btnCodexPip.textContent = s.pipOpen ? '🪟 收回' : '🪟 悬浮'
+
   presetSelect.value = s.streamPreset
   deviceSelect.value = s.devicePreset
 
   btnOverlay.classList.toggle('active', s.overlayEnabled)
+  cpBtnOverlay.classList.toggle('active', s.overlayEnabled)
   overlayLayer.classList.toggle('show', s.overlayEnabled)
   btnRecord.classList.toggle('rec-on', s.recording)
   stageWrap.classList.toggle('recording', s.recording && !s.aiPaused)
@@ -150,44 +187,58 @@ function renderState(s: StageState): void {
     urlInput.value = s.activeUrl || ''
   }
 
-  // Human handoff request banner
   if (s.humanRequestReason) {
     handoffText.textContent = `✋ AI 请求协助：${s.humanRequestReason}`
     handoffBar.classList.add('show')
-    floatingBanner.className = 'floating-banner'
-    floatingBanner.textContent = ''
   } else {
     handoffBar.classList.remove('show')
   }
 
-  if (s.aiPaused) {
+  // Update both Pro button & Codex floating pill
+  if (s.humanRequestReason) {
+    btnTakeover.className = 'btn takeover-on'
+    btnTakeover.textContent = '✋ 协助中'
+    stageWrap.classList.add('paused')
+    stageWrap.classList.remove('ai-busy')
+    cpDot.className = 'cp-dot paused'
+    cpText.textContent = '人工协助中 · 完成后点击交还'
+    cpBtnTakeover.className = 'cp-btn resume'
+    cpBtnTakeover.textContent = '✅ 交还 AI'
+  } else if (s.aiPaused) {
     btnTakeover.className = 'btn takeover-on'
     btnTakeover.textContent = '✋ 接管中'
     stageWrap.classList.add('paused')
     stageWrap.classList.remove('ai-busy')
-    if (!s.humanRequestReason) {
-      floatingBanner.className = 'floating-banner paused'
-      floatingBanner.textContent = '✋ 人工接管中 — AI 已暂停'
-    }
+    cpDot.className = 'cp-dot paused'
+    cpText.textContent = '人工接管中 · 可直接操作'
+    cpBtnTakeover.className = 'cp-btn'
+    cpBtnTakeover.textContent = '▶ 恢复 AI'
   } else if (s.aiBusy) {
     btnTakeover.className = 'btn takeover-off'
     btnTakeover.textContent = '🤖 操作中'
     stageWrap.classList.remove('paused')
     stageWrap.classList.add('ai-busy')
-    floatingBanner.className = 'floating-banner ai'
-    floatingBanner.textContent = `🤖 ${s.aiStatusText}`
+    cpDot.className = 'cp-dot busy'
+    cpText.textContent = s.aiStatusText
+    cpBtnTakeover.className = 'cp-btn'
+    cpBtnTakeover.textContent = '✋ 接管'
   } else {
     btnTakeover.className = 'btn takeover-off'
     btnTakeover.textContent = '🤖 AI可控'
     stageWrap.classList.remove('paused', 'ai-busy')
-    floatingBanner.className = 'floating-banner'
-    floatingBanner.textContent = ''
+    cpDot.className = 'cp-dot'
+    cpText.textContent = s.connected
+      ? `${s.viewportWidth}×${s.viewportHeight} · 点击画面可直控`
+      : '未连接 Chrome'
+    cpBtnTakeover.className = 'cp-btn'
+    cpBtnTakeover.textContent = '✋ 接管'
   }
 
   if (s.connected) {
     emptyState.classList.add('hidden')
-    viewportBox.classList.add('visible')
+    frameRing.classList.add('visible')
     stageCaption.classList.add('visible')
+    codexPill.classList.add('visible')
     const devLabel =
       s.devicePreset === 'mobile'
         ? '📱 手机'
@@ -200,8 +251,9 @@ function renderState(s: StageState): void {
     stageCaption.textContent = `${s.viewportWidth}×${s.viewportHeight}${fpsPart} · ${devLabel} · 点击/滚轮/中文输入直控 Chrome`
   } else {
     emptyState.classList.remove('hidden')
-    viewportBox.classList.remove('visible')
+    frameRing.classList.remove('visible')
     stageCaption.classList.remove('visible')
+    codexPill.classList.remove('visible')
     tabGridWrap.classList.remove('show')
     gridOpen = false
     if (s.lastError) {
@@ -290,7 +342,7 @@ function renderTabGrid(): void {
 
 function renderFrame(frame: FramePayload): void {
   viewportImg.src = `data:image/jpeg;base64,${frame.data}`
-  viewportBox.classList.add('visible')
+  frameRing.classList.add('visible')
   emptyState.classList.add('hidden')
   if (currentState) {
     currentState.fps = frame.fps
@@ -327,10 +379,15 @@ function renderAiCursor(payload: AiCursorPayload): void {
 
   const scaleX = rect.width / payload.width
   const scaleY = rect.height / payload.height
-  const px = payload.x * scaleX
-  const py = payload.y * scaleY
+  const rawX = payload.x * scaleX
+  const rawY = payload.y * scaleY
+  const px = Math.max(12, Math.min(rect.width - 14, rawX))
+  const py = Math.max(12, Math.min(rect.height - 18, rawY))
   aiCursor.style.left = `${px}px`
   aiCursor.style.top = `${py}px`
+  aiCursorLabel.style.left = px > rect.width * 0.58 ? 'auto' : '14px'
+  aiCursorLabel.style.right = px > rect.width * 0.58 ? '14px' : 'auto'
+  aiCursorLabel.style.top = py < 22 ? '10px' : '-4px'
   aiCursorLabel.textContent = `🤖 ${payload.label}`
   aiCursor.classList.add('show')
 
@@ -520,18 +577,21 @@ function renderDrawer(): void {
     return
   }
 
-  // MCP + Inspector tab
+  // MCP + Extension + Inspector tab
   const mcpUrl = currentState?.mcpUrl || 'http://127.0.0.1:19222/mcp'
-  const mcpState = currentState?.mcpListening ? '运行中 · 18 工具' : '未监听'
+  const mcpState = currentState?.mcpListening ? '运行中 · 19 工具' : '未监听'
+  const extPath = currentState?.extensionPath || ''
+  const extBadge = currentState?.extensionConnected ? '已接入主 Chrome' : '未加载（可免重启直连主 Chrome）'
   const inspectHtml = lastInspect
     ? `<div class="mcp-row"><span>${escapeHtml(lastInspect.selector)}</span><button id="btnCopySel" class="btn" style="height:20px;">复制</button></div>` +
       `<div style="color:var(--orca-muted-foreground);font-size:10px;">文本：${escapeHtml(lastInspect.text || '(无)')} · ${lastInspect.rect.width}×${lastInspect.rect.height}</div>`
-    : `<div style="color:var(--orca-muted-foreground);font-size:10px;">点工具栏 🎯 后，再点小屏任意位置即可检查元素选择器；点 @e 可实时叠加交互元素编号。</div>`
+    : ''
 
   drawerBody.innerHTML =
     `<div class="mcp-card">` +
     `<div class="mcp-row"><span>MCP: ${escapeHtml(mcpUrl)} (${mcpState})</span><button id="btnCopyMcp" class="btn" style="height:20px;">复制</button></div>` +
-    `<div class="toolbar-inline"><button id="btnScanDemo" class="btn" ${currentState?.connected ? '' : 'disabled'}>🔍 扫描当前页元素</button></div>` +
+    `<div class="mcp-row"><span>主 Chrome 扩展: ${escapeHtml(extBadge)}</span><button id="btnCopyExt" class="btn" style="height:20px;">复制目录</button></div>` +
+    `<div class="toolbar-inline"><button id="btnScanDemo" class="btn" ${currentState?.connected ? '' : 'disabled'}>🔍 扫描当前页</button><button id="btnTogglePipTab" class="btn" ${currentState?.pipSupported ? '' : 'disabled'}>🪟 ${currentState?.pipOpen ? '关闭悬浮窗' : '打开悬浮窗'}</button></div>` +
     inspectHtml +
     `</div>`
 
@@ -540,6 +600,13 @@ function renderDrawer(): void {
     btnCopyMcp.onclick = () => {
       void navigator.clipboard?.writeText(mcpUrl)
       showToast('已复制 MCP 地址')
+    }
+  }
+  const btnCopyExt = document.getElementById('btnCopyExt')
+  if (btnCopyExt) {
+    btnCopyExt.onclick = () => {
+      void navigator.clipboard?.writeText(extPath)
+      showToast('已复制扩展路径，在 chrome://extensions 加载即可')
     }
   }
   const btnCopySel = document.getElementById('btnCopySel')
@@ -560,6 +627,13 @@ function renderDrawer(): void {
       activeDrawerTab = 'actions'
       syncDrawerTabButtons()
       renderDrawer()
+    }
+  }
+  const btnTogglePipTab = document.getElementById('btnTogglePipTab')
+  if (btnTogglePipTab) {
+    btnTogglePipTab.onclick = async () => {
+      const res = await orca.plugin.request('stage.togglePip', {})
+      renderState(res.state)
     }
   }
 }
@@ -657,75 +731,90 @@ viewportBox.addEventListener(
     const pt = mapEventToChromeCoords(ev)
     if (!pt) return
     ev.preventDefault()
-    void orca.plugin.request('stage.wheel', {
-      x: pt.x,
-      y: pt.y,
-      deltaX: ev.deltaX,
-      deltaY: ev.deltaY
-    })
+    void orca.plugin.request('stage.wheel', { x: pt.x, y: pt.y, deltaX: ev.deltaX, deltaY: ev.deltaY })
   },
   { passive: false }
 )
 
 viewportBox.addEventListener('contextmenu', (ev) => ev.preventDefault())
 
-imeSink.addEventListener('compositionstart', () => {
-  composing = true
-})
-
+imeSink.addEventListener('compositionstart', () => { composing = true })
 imeSink.addEventListener('compositionend', (ev) => {
   composing = false
   const text = ev.data || imeSink.value
   imeSink.value = ''
   if (text) void orca.plugin.request('stage.insertText', { text })
 })
-
 imeSink.addEventListener('input', () => {
   if (composing) return
   const text = imeSink.value
   imeSink.value = ''
   if (text) void orca.plugin.request('stage.insertText', { text })
 })
-
 imeSink.addEventListener('keydown', (ev) => {
   if (composing) return
   const special = new Set([
-    'Enter',
-    'Backspace',
-    'Tab',
-    'Escape',
-    'ArrowUp',
-    'ArrowDown',
-    'ArrowLeft',
-    'ArrowRight',
-    'Delete',
-    'Home',
-    'End',
-    'PageUp',
-    'PageDown'
+    'Enter', 'Backspace', 'Tab', 'Escape',
+    'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+    'Delete', 'Home', 'End', 'PageUp', 'PageDown'
   ])
   if (special.has(ev.key) || ev.metaKey || ev.ctrlKey) {
     ev.preventDefault()
-    const modifiers =
-      (ev.altKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.metaKey ? 4 : 0) | (ev.shiftKey ? 8 : 0)
-    void orca.plugin.request('stage.key', {
-      type: 'keyDown',
-      key: ev.key,
-      code: ev.code,
-      windowsVirtualKeyCode: ev.keyCode,
-      modifiers
-    })
-    void orca.plugin.request('stage.key', {
-      type: 'keyUp',
-      key: ev.key,
-      code: ev.code,
-      windowsVirtualKeyCode: ev.keyCode,
-      modifiers
-    })
+    const modifiers = (ev.altKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.metaKey ? 4 : 0) | (ev.shiftKey ? 8 : 0)
+    void orca.plugin.request('stage.key', { type: 'keyDown', key: ev.key, code: ev.code, windowsVirtualKeyCode: ev.keyCode, modifiers })
+    void orca.plugin.request('stage.key', { type: 'keyUp', key: ev.key, code: ev.code, windowsVirtualKeyCode: ev.keyCode, modifiers })
   }
 })
 
-// Toolbar buttons
+// Mode & PiP toggles
+btnToPro.onclick = async () => {
+  const res = await orca.plugin.request('stage.setUiMode', { mode: 'pro' })
+  renderState(res.state)
+}
+btnToCodex.onclick = async () => {
+  const res = await orca.plugin.request('stage.setUiMode', { mode: 'codex' })
+  renderState(res.state)
+}
+
+async function handleTogglePip(): Promise<void> {
+  try {
+    showToast(currentState?.pipOpen ? '正在收回悬浮小窗…' : '正在打开 macOS 悬浮小窗…')
+    const res = await orca.plugin.request('stage.togglePip', {})
+    renderState(res.state)
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err))
+  }
+}
+btnPip.onclick = handleTogglePip
+btnCodexPip.onclick = handleTogglePip
+
+cpBtnTakeover.onclick = async () => {
+  if (currentState?.humanRequestReason) {
+    const res = await orca.plugin.request('stage.resolveHumanRequest', { note: '极简胶囊交还 AI' })
+    renderState(res.state)
+    showToast('已交还控制权给 AI')
+  } else {
+    const res = await orca.plugin.request('stage.setPaused', { paused: !(currentState?.aiPaused ?? false) })
+    renderState(res.state)
+  }
+}
+
+cpBtnOverlay.onclick = async () => {
+  const next = !(currentState?.overlayEnabled ?? false)
+  const res = await orca.plugin.request('stage.setOverlay', { enabled: next })
+  overlayElements = res.elements
+  renderState(res.state)
+  renderOverlayElements()
+}
+
+btnCopyExtPath.onclick = () => {
+  if (currentState?.extensionPath) {
+    void navigator.clipboard?.writeText(currentState.extensionPath)
+    showToast('已复制扩展目录，请到 chrome://extensions 加载')
+  }
+}
+
+// Toolbar actions
 btnLaunchChrome.onclick = async () => {
   btnLaunchChrome.disabled = true
   btnLaunchChrome.textContent = '正在启动 Chrome…'
@@ -957,7 +1046,7 @@ orca.plugin.on('stage.network', (entry) => {
   if (activeDrawerTab === 'network') renderDrawer()
 })
 
-// Bootstrap initial snapshot
+// Bootstrap initial state
 void orca.plugin
   .request('stage.getState')
   .then((res) => {
