@@ -384,7 +384,7 @@ export class CdpPageClient {
   async closeTab(tabId: string): Promise<void> {
     if (this.isUsingExtension && this.extBridge) {
       await this.extBridge.closeTab(tabId)
-      if (this.activeTabId === tabId) this.detach()
+      if (this.activeTabId === tabId) this.resetLocalAttachState()
       return
     }
     if (!this.activeEndpoint) throw new Error('尚未连接 Chrome')
@@ -395,13 +395,16 @@ export class CdpPageClient {
   }
 
   async attachToTab(tab: ChromeTabInfo, preset: StreamPreset = this.preset): Promise<void> {
-    this.detach()
     this.preset = preset
 
     if (this.isUsingExtension && this.extBridge) {
+      // Do NOT send an unawaited detachTab() here: background.js's attachTab()
+      // serially detaches the previous tab before attaching the new one.
+      this.resetLocalAttachState()
       await this.extBridge.attachTab(tab.id)
       this.activeTabId = tab.id
     } else {
+      this.detach()
       if (!tab.webSocketDebuggerUrl) {
         throw new Error('该标签页未提供 WebSocket 调试地址，可能已被其他 DevTools 占用')
       }
@@ -454,15 +457,11 @@ export class CdpPageClient {
     await this.startScreencast(preset)
   }
 
-  detach(): void {
+  private resetLocalAttachState(): void {
     this.streaming = false
-    const wasExt = this.isUsingExtension
     this.activeTabId = null
     this.frameTimestamps = []
     this.requestMeta.clear()
-    if (wasExt && this.extBridge) {
-      void this.extBridge.detachTab()
-    }
     if (this.ws) {
       const old = this.ws
       this.ws = null
@@ -473,6 +472,18 @@ export class CdpPageClient {
       }
     }
     this.rejectAllPending(new Error('已断开标签页连接'))
+  }
+
+  handleExternalDetach(): void {
+    this.resetLocalAttachState()
+  }
+
+  detach(): void {
+    const wasExt = this.isUsingExtension
+    this.resetLocalAttachState()
+    if (wasExt && this.extBridge) {
+      void this.extBridge.detachTab()
+    }
   }
 
   disconnectAll(): void {

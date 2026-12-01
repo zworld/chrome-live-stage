@@ -390,6 +390,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     cdpPort,
     cdpSource: null,
     extensionConnected: false,
+    extensionNeedsRefresh: false,
     extensionPath,
     browserVersion: null,
     mcpUrl: `http://127.0.0.1:${mcpPort}/mcp`,
@@ -455,15 +456,39 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     if (state.cdpSource === 'extension' && extBridge.connected) {
-      const usedScripting = await extBridge.setTabMarkers(unique, mode)
+      const usedScripting = extBridge.hasScripting ? await extBridge.setTabMarkers(unique, mode) : false
       if (!usedScripting) {
-        const prevActive = state.activeTabId
-        for (const id of unique) {
-          const t = tabs.find((x) => x.id === id) || { id, title: '', url: '', type: 'page' }
-          await cdp.setTabVisualMarkerOnTab(t, mode).catch(() => {})
-        }
-        if (mode !== 'clear' && prevActive && unique.some((id) => id !== prevActive)) {
-          await extBridge.attachTab(prevActive).catch(() => {})
+        if (mode !== 'clear') {
+          // Older unrefreshed extension without chrome.scripting:
+          // NEVER steal the single chrome.debugger away from the active tab for background tabs.
+          // Background tabs receive their marker automatically when switched to.
+          if (state.activeTabId && unique.includes(state.activeTabId) && cdp.isAttached) {
+            await cdp.setTabVisualMarker(mode).catch(() => {})
+          }
+        } else {
+          // Clearing markers: clear the currently attached active tab first, then serially clear
+          // any remaining marked tabs. If another tab stays active after a single-tab clear,
+          // restore full attachment (domains + screencast) on that active tab.
+          const stayActiveId = state.activeTabId && !unique.includes(state.activeTabId) ? state.activeTabId : null
+          const ordered = state.activeTabId && unique.includes(state.activeTabId)
+            ? [state.activeTabId, ...unique.filter((id) => id !== state.activeTabId)]
+            : unique
+          let switchedAway = false
+          for (const id of ordered) {
+            if (id === state.activeTabId && cdp.isAttached && !switchedAway) {
+              await cdp.setTabVisualMarker('clear').catch(() => {})
+            } else {
+              const t = tabs.find((x) => x.id === id) || { id, title: '', url: '', type: 'page' }
+              await cdp.setTabVisualMarkerOnTab(t, 'clear').catch(() => {})
+              switchedAway = true
+            }
+          }
+          if (stayActiveId && switchedAway) {
+            const stayTab = tabs.find((x) => x.id === stayActiveId)
+            if (stayTab) {
+              await cdp.attachToTab(stayTab, state.streamPreset).catch(() => {})
+            }
+          }
         }
       }
       await extBridge.setTabGroup(unique, mode).catch(() => {})
@@ -833,8 +858,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   const extBridge = new ChromeExtensionBridge({
-    onConnected: async ({ browserVersion, tabs: extTabs }) => {
+    onConnected: async ({ browserVersion, hasScripting, tabs: extTabs }) => {
       state.extensionConnected = true
+      state.extensionNeedsRefresh = !hasScripting
       cdp.useExtensionMode(true)
       state.connected = true
       state.connecting = false
@@ -848,6 +874,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     },
     onDisconnected: () => {
       state.extensionConnected = false
+      state.extensionNeedsRefresh = false
       if (state.cdpSource === 'extension') {
         cdp.disconnectAll()
         state.connected = false
@@ -882,8 +909,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     },
     onTabDetached: (detachedTabId, reason) => {
       if (!cdp.isUsingExtension) return
+      // Ignore stale/delayed detach events from a previously active tab after switching.
+      if (detachedTabId && state.activeTabId && detachedTabId !== state.activeTabId) {
+        return
+      }
       const targetId = detachedTabId || state.activeTabId
-      cdp.detach()
+      cdp.handleExternalDetach()
       recordAction('system', '扩展标签页分离', reason)
       if (targetId) {
         void releaseOperatedTab(targetId, false)
@@ -951,7 +982,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (state.operatedTabIds.length >= 2 && (prevCount < 2 || state.operatedTabIds.length !== prevCount)) {
       flushOperatedThumbnails()
     }
-    void syncChromeTabMarkers()
+    await syncChromeTabMarkers().catch(() => {})
     void refreshTabs()
     if (state.overlayEnabled) {
       void syncOverlayIfEnabled()

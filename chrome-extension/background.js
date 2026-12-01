@@ -3,10 +3,18 @@ const DEFAULT_PORT = 19222;
 let ws = null;
 let bridgePort = DEFAULT_PORT;
 let attachedTabId = null;
+let switchingDetachTabId = null;
 let connected = false;
 let lastStatus = '正在连接 Orca…';
 const orcaGroupByWindow = new Map();
 const groupedByOrcaTabs = new Set();
+let debuggerQueue = Promise.resolve();
+
+function enqueueDebugger(fn) {
+  const next = debuggerQueue.then(fn, fn);
+  debuggerQueue = next.then(() => undefined, () => undefined);
+  return next;
+}
 
 chrome.storage.local.get(['bridgePort'], (res) => {
   if (typeof res.bridgePort === 'number') bridgePort = res.bridgePort;
@@ -48,6 +56,11 @@ function connect() {
     sendMsg({
       type: 'hello',
       browserVersion: `Chrome (主浏览器扩展 · ${navigator.userAgent.match(/Chrome\/[\d.]+/)?.[0] || 'MV3'})`,
+      extVersion: chrome.runtime.getManifest?.()?.version || '0.3.1',
+      capabilities: {
+        scripting: Boolean(chrome.scripting && chrome.scripting.executeScript),
+        tabGroups: Boolean(chrome.tabs.group && chrome.tabGroups)
+      },
       tabs
     });
   };
@@ -91,8 +104,13 @@ async function listNormalTabs() {
 
 async function attachTab(tabIdNum) {
   if (attachedTabId !== null && attachedTabId !== tabIdNum) {
-    await chrome.debugger.detach({ tabId: attachedTabId }).catch(() => {});
-    attachedTabId = null;
+    switchingDetachTabId = attachedTabId;
+    try {
+      await chrome.debugger.detach({ tabId: attachedTabId }).catch(() => {});
+    } finally {
+      attachedTabId = null;
+      switchingDetachTabId = null;
+    }
   }
   if (attachedTabId !== tabIdNum) {
     await chrome.debugger.attach({ tabId: tabIdNum }, '1.3');
@@ -111,6 +129,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 });
 
 chrome.debugger.onDetach.addListener((source, reason) => {
+  if (source.tabId === switchingDetachTabId) return;
   if (source.tabId === attachedTabId) {
     attachedTabId = null;
     sendMsg({ type: 'detached', tabId: String(source.tabId), reason });
@@ -171,17 +190,26 @@ async function handleRequest(msg) {
     }
     if (action === 'closeTab') {
       const num = Number(msg.tabId);
-      if (attachedTabId === num) {
-        await chrome.debugger.detach({ tabId: num }).catch(() => {});
-        attachedTabId = null;
-      }
-      await chrome.tabs.remove(num);
+      await enqueueDebugger(async () => {
+        if (attachedTabId === num) {
+          switchingDetachTabId = num;
+          try {
+            await chrome.debugger.detach({ tabId: num }).catch(() => {});
+          } finally {
+            attachedTabId = null;
+            switchingDetachTabId = null;
+          }
+        }
+        await chrome.tabs.remove(num);
+      });
       return reply(true, { ok: true });
     }
     if (action === 'attachTab') {
       const num = Number(msg.tabId);
-      await attachTab(num);
-      await chrome.tabs.update(num, { active: true }).catch(() => {});
+      await enqueueDebugger(async () => {
+        await attachTab(num);
+        await chrome.tabs.update(num, { active: true }).catch(() => {});
+      });
       return reply(true, { ok: true, tabId: String(num) });
     }
     if (action === 'focusTab') {
@@ -317,21 +345,30 @@ async function handleRequest(msg) {
       return reply(true, { ok: true, mode, count: tabIds.length });
     }
     if (action === 'detachTab') {
-      if (attachedTabId !== null) {
-        await chrome.debugger.detach({ tabId: attachedTabId }).catch(() => {});
-        attachedTabId = null;
-      }
+      await enqueueDebugger(async () => {
+        if (attachedTabId !== null) {
+          switchingDetachTabId = attachedTabId;
+          try {
+            await chrome.debugger.detach({ tabId: attachedTabId }).catch(() => {});
+          } finally {
+            attachedTabId = null;
+            switchingDetachTabId = null;
+          }
+        }
+      });
       return reply(true, { ok: true });
     }
     if (action === 'cdp') {
-      const num = msg.tabId ? Number(msg.tabId) : attachedTabId;
-      if (typeof num !== 'number' || Number.isNaN(num)) {
-        throw new Error('尚未附加主 Chrome 标签页');
-      }
-      if (attachedTabId !== num) {
-        await attachTab(num);
-      }
-      const res = await chrome.debugger.sendCommand({ tabId: num }, msg.method, msg.params || {});
+      const res = await enqueueDebugger(async () => {
+        const num = msg.tabId ? Number(msg.tabId) : attachedTabId;
+        if (typeof num !== 'number' || Number.isNaN(num)) {
+          throw new Error('尚未附加主 Chrome 标签页');
+        }
+        if (attachedTabId !== num) {
+          await attachTab(num);
+        }
+        return await chrome.debugger.sendCommand({ tabId: num }, msg.method, msg.params || {});
+      });
       return reply(true, res ?? {});
     }
     return reply(false, null, `Unknown action: ${action}`);
@@ -358,7 +395,7 @@ chrome.runtime.onMessage.addListener((req, _sender, sendResponse) => {
   if (req.type === 'popup_attach_current') {
     chrome.tabs.query({ active: true, currentWindow: true }).then(async ([tab]) => {
       if (tab && typeof tab.id === 'number') {
-        await attachTab(tab.id);
+        await enqueueDebugger(() => attachTab(tab.id));
         sendMsg({ type: 'focus_tab', tabId: String(tab.id) });
       }
       sendResponse({ ok: true });

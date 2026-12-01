@@ -36,6 +36,7 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.equal(initial.state.overlayEnabled, false)
     assert.equal(initial.state.uiMode, 'codex')
     assert.equal(initial.state.extensionConnected, false)
+    assert.equal(initial.state.extensionNeedsRefresh, false)
     assert.equal(initial.state.pipOpen, false)
     assert.equal(initial.state.pipPinned, false)
     assert.equal(initial.state.autoCloseCountdownSec, null)
@@ -116,6 +117,7 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
 
   test('ChromeExtensionBridge handles hello, listTabs RPC, and CDP events', async () => {
     let connectedVersion = ''
+    let connectedScripting = false
     let receivedEvent = ''
     const sentPayloads: Record<string, unknown>[] = []
     let msgHandler: ((raw: string) => void) | null = null
@@ -154,6 +156,7 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     const bridge = new ChromeExtensionBridge({
       onConnected: (info) => {
         connectedVersion = info.browserVersion
+        connectedScripting = info.hasScripting
       },
       onDisconnected: () => {},
       onTabsChanged: () => {},
@@ -165,8 +168,19 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     })
 
     bridge.attachSocket(fakeWs)
-    msgHandler?.(JSON.stringify({ type: 'hello', browserVersion: 'Chrome/149 MV3', tabs: [] }))
+    msgHandler?.(
+      JSON.stringify({
+        type: 'hello',
+        browserVersion: 'Chrome/149 MV3',
+        extVersion: '0.3.1',
+        capabilities: { scripting: true, tabGroups: true },
+        tabs: []
+      })
+    )
     assert.equal(connectedVersion, 'Chrome/149 MV3')
+    assert.equal(connectedScripting, true)
+    assert.equal(bridge.extVersion, '0.3.1')
+    assert.equal(bridge.hasScripting, true)
 
     const tabs = await bridge.listTabs()
     assert.equal(tabs.length, 1)
@@ -202,6 +216,7 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.ok(html.includes('btnPin'))
     assert.ok(html.includes('layoutStageBox'))
     assert.ok(html.includes('__onPipResize'))
+    assert.ok(html.includes('white-space: pre-line'))
   })
 
   test('LocalMcpBridge exposes 22 tools, HEAD /health & /pip-ui, chrome_close_tab, and WS upgrade', async () => {

@@ -7,7 +7,7 @@ final class PipPanel: NSPanel {
 }
 
 @MainActor
-final class PipDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler {
+final class PipDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate {
     var panel: PipPanel!
     var webView: WKWebView!
     let targetURL: URL
@@ -89,6 +89,7 @@ final class PipDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         let wv = WKWebView(frame: p.contentView!.bounds, configuration: config)
         wv.autoresizingMask = [.width, .height]
         wv.setValue(false, forKey: "drawsBackground")
+        wv.navigationDelegate = self
         wv.load(URLRequest(url: targetURL))
 
         p.contentView?.wantsLayer = true
@@ -108,6 +109,10 @@ final class PipDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
     func windowDidResize(_ notification: Notification) {
         saveFrame()
+        syncExpandUi()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         syncExpandUi()
     }
 

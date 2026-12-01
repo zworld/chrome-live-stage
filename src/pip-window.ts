@@ -189,6 +189,7 @@ export function renderPipHtml(mcpPort: number): string {
   }
   .empty {
     font-size: 11.5px; color: #94a3b8; text-align: center; padding: 14px; line-height: 1.55;
+    white-space: pre-line;
   }
 
   /* Codex Multi-Tab Wall (Overlay when ⊞ toggled) */

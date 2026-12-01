@@ -19,6 +19,7 @@ export interface StageState {
   cdpPort: number
   cdpSource: 'extension' | 'port' | 'active-port' | 'launched' | null
   extensionConnected: boolean
+  extensionNeedsRefresh: boolean
   extensionPath: string
   browserVersion: string | null
   mcpUrl: string

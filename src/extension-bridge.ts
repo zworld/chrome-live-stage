@@ -8,7 +8,12 @@ type PendingReq = {
 }
 
 export interface ExtensionBridgeCallbacks {
-  onConnected: (info: { browserVersion: string; tabs: ChromeTabInfo[] }) => void
+  onConnected: (info: {
+    browserVersion: string
+    extVersion: string
+    hasScripting: boolean
+    tabs: ChromeTabInfo[]
+  }) => void
   onDisconnected: () => void
   onTabsChanged: (tabs: ChromeTabInfo[]) => void
   onFocusTab: (tabId: string) => void
@@ -22,6 +27,8 @@ export class ChromeExtensionBridge {
   private seq = 1
   private callbacks: ExtensionBridgeCallbacks
   private version = 'Chrome (MV3 扩展)'
+  private _extVersion = ''
+  private _hasScripting = false
 
   constructor(callbacks: ExtensionBridgeCallbacks) {
     this.callbacks = callbacks
@@ -33,6 +40,14 @@ export class ChromeExtensionBridge {
 
   get browserVersion(): string {
     return this.version
+  }
+
+  get extVersion(): string {
+    return this._extVersion
+  }
+
+  get hasScripting(): boolean {
+    return this._hasScripting
   }
 
   attachSocket(ws: SimpleWsClient): void {
@@ -51,8 +66,19 @@ export class ChromeExtensionBridge {
       const type = String(msg.type || '')
       if (type === 'hello') {
         this.version = String(msg.browserVersion || 'Chrome (MV3 扩展)')
+        this._extVersion = typeof msg.extVersion === 'string' ? msg.extVersion : ''
+        const caps =
+          msg.capabilities && typeof msg.capabilities === 'object'
+            ? (msg.capabilities as Record<string, unknown>)
+            : null
+        this._hasScripting = Boolean(caps?.scripting)
         const tabs = Array.isArray(msg.tabs) ? (msg.tabs as ChromeTabInfo[]) : []
-        this.callbacks.onConnected({ browserVersion: this.version, tabs })
+        this.callbacks.onConnected({
+          browserVersion: this.version,
+          extVersion: this._extVersion,
+          hasScripting: this._hasScripting,
+          tabs
+        })
         return
       }
       if (type === 'reply') {
@@ -89,6 +115,8 @@ export class ChromeExtensionBridge {
     ws.onClose(() => {
       if (this.client === ws) {
         this.client = null
+        this._extVersion = ''
+        this._hasScripting = false
         for (const [, p] of this.pending) {
           clearTimeout(p.timer)
           p.reject(new Error('Chrome 扩展连接已断开'))

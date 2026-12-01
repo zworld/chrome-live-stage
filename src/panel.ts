@@ -828,7 +828,14 @@ function renderDrawer(): void {
   const mcpUrl = currentState?.mcpUrl || 'http://127.0.0.1:19222/mcp'
   const mcpState = currentState?.mcpListening ? '运行中 · 22 工具' : '未监听'
   const extPath = currentState?.extensionPath || ''
-  const extBadge = currentState?.extensionConnected ? '已接入主 Chrome' : '未加载（可免重启直连主 Chrome）'
+  const extBadge = currentState?.extensionConnected
+    ? currentState.extensionNeedsRefresh
+      ? '已接入主 Chrome（待刷新升级）'
+      : '已接入主 Chrome'
+    : '未加载（可免重启直连主 Chrome）'
+  const extRefreshHint = currentState?.extensionNeedsRefresh
+    ? `<div style="padding:5px 7px;border-radius:6px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.34);color:#d97706;font-size:10px;line-height:1.45;">有新版扩展可用：请在 <code>chrome://extensions</code> 点击刷新 ↻（启用无感多 Tab 标记与智能分组）。</div>`
+    : ''
   const inspectHtml = lastInspect
     ? `<div class="mcp-row"><span>${escapeHtml(lastInspect.selector)}</span><button id="btnCopySel" class="btn" style="height:20px;">复制</button></div>` +
       `<div style="color:var(--orca-muted-foreground);font-size:10px;">文本：${escapeHtml(lastInspect.text || '(无)')} · ${lastInspect.rect.width}×${lastInspect.rect.height}</div>`
@@ -838,6 +845,7 @@ function renderDrawer(): void {
     `<div class="mcp-card">` +
     `<div class="mcp-row"><span>MCP: ${escapeHtml(mcpUrl)} (${mcpState})</span><button id="btnCopyMcp" class="btn" style="height:20px;">复制</button></div>` +
     `<div class="mcp-row"><span>主 Chrome 扩展: ${escapeHtml(extBadge)}</span><button id="btnCopyExt" class="btn" style="height:20px;">复制目录</button></div>` +
+    extRefreshHint +
     `<div class="toolbar-inline"><button id="btnScanDemo" class="btn" ${currentState?.connected ? '' : 'disabled'}>🔍 扫描当前页</button><button id="btnTogglePipTab" class="btn" ${currentState?.pipSupported ? '' : 'disabled'}>🪟 ${currentState?.pipOpen ? '关闭悬浮窗' : '打开悬浮窗'}</button></div>` +
     inspectHtml +
     `</div>`

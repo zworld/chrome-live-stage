@@ -741,6 +741,11 @@
       cursor: pointer;
     }
     .dtab.active { background: var(--orca-accent, #262a35); color: var(--orca-foreground, #f3f4f6); font-weight: 600; }
+    @media (max-width: 360px) {
+      .drawer-head { padding: 0 4px; gap: 3px; }
+      .drawer-tabs { gap: 1px; }
+      .dtab { padding: 0 4px; font-size: 10px; }
+    }
     .badge { padding: 0 4px; border-radius: 999px; font-size: 9.5px; font-weight: 700; background: rgba(239, 68, 68, 0.18); color: #ef4444; display: none; }
     .badge.info { background: rgba(59, 130, 246, 0.18); color: #3b82f6; }
     .badge.show { display: inline-block; }
@@ -968,7 +973,7 @@
           <button class="dtab" data-tab="console">Console <span id="consoleBadge" class="badge">0</span></button>
           <button class="dtab" data-tab="network">Network <span id="networkBadge" class="badge">0</span></button>
           <button class="dtab" data-tab="record">录制 <span id="recordBadge" class="badge info">0</span></button>
-          <button class="dtab" data-tab="mcp">MCP / 扩展</button>
+          <button class="dtab" data-tab="mcp">MCP<span class="btn-lbl"> / 扩展</span></button>
         </div>
         <div class="drawer-actions">
           <button id="btnCopyBug" class="btn" aria-label="复制排障诊断包" title="一键复制 AI 排障诊断包" style="height:20px;padding:0 5px;font-size:10px;">📋<span class="btn-lbl"> 排障包</span></button>
