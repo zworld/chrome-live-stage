@@ -36,6 +36,7 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.equal(initial.state.uiMode, 'codex')
     assert.equal(initial.state.extensionConnected, false)
     assert.equal(initial.state.pipOpen, false)
+    assert.ok(Array.isArray(initial.state.operatedTabIds))
     assert.ok(typeof initial.state.extensionPath === 'string' && initial.state.extensionPath.includes('chrome-extension'))
 
     const proMode = await w.request('stage.setUiMode', { mode: 'pro' })
@@ -168,7 +169,7 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.equal(bridge.connected, false)
   })
 
-  test('renderPipHtml embeds WebSocket pip endpoint, auto-reconnect, jump-to-tab, and takeover controls', () => {
+  test('renderPipHtml embeds native drag, multi-tab rail/wall, auto-reconnect, jump-to-tab, and takeover controls', () => {
     const html = renderPipHtml(19222)
     assert.ok(html.includes('ws://127.0.0.1:19222/pip'))
     assert.ok(html.includes('pip-shell'))
@@ -176,6 +177,10 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.ok(html.includes('btnJump'))
     assert.ok(html.includes('focusTab'))
     assert.ok(html.includes('connectWs'))
+    assert.ok(html.includes('startDrag'))
+    assert.ok(html.includes('tabRail'))
+    assert.ok(html.includes('wallArea'))
+    assert.ok(html.includes('toggleExpand'))
   })
 
   test('LocalMcpBridge exposes 20 tools, multi-tab tabId, chrome_focus_tab, /pip-ui and WS upgrade', async () => {

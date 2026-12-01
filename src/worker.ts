@@ -318,6 +318,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let recordedSteps: RecordedStep[] = []
   let savedMacros: SavedMacro[] = []
   let lastFrame: FramePayload | null = null
+  const tabFrames = new Map<string, FramePayload>()
+  const lastThumbPushAt = new Map<string, number>()
+  const MAX_CACHED_TABS = 12
   let savedUiMode: UiMode = 'codex'
   let savedPipOpen = false
   let shuttingDown = false
@@ -370,6 +373,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     pipSupported: pipManager.supported,
     uiMode: savedUiMode,
     activeTabId: null,
+    operatedTabIds: [],
     activeUrl: '',
     activeTitle: '',
     viewportWidth: 1280,
@@ -391,10 +395,54 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   function pushState(): void {
-    const snap = { ...state }
+    const snap = { ...state, operatedTabIds: [...state.operatedTabIds] }
     orca.panels.post('stage.state', snap)
     broadcastPip({ type: 'state', state: snap })
     void updateStatusBar()
+  }
+
+  function pushTabs(list: ChromeTabInfo[]): void {
+    const validIds = new Set(list.map((t) => t.id))
+    state.operatedTabIds = state.operatedTabIds.filter((id) => validIds.has(id))
+    for (const cachedId of tabFrames.keys()) {
+      if (!validIds.has(cachedId)) {
+        tabFrames.delete(cachedId)
+        lastThumbPushAt.delete(cachedId)
+      }
+    }
+    const payload = { tabs: list, activeTabId: state.activeTabId, operatedTabIds: [...state.operatedTabIds] }
+    orca.panels.post('stage.tabs', payload)
+    broadcastPip({ type: 'tabs', ...payload })
+  }
+
+  function markOperatedTab(tabId: string | null | undefined): void {
+    if (!tabId) return
+    const next = [tabId, ...state.operatedTabIds.filter((id) => id !== tabId)].slice(0, MAX_CACHED_TABS)
+    state.operatedTabIds = next
+  }
+
+  function cacheAndBroadcastTabThumb(tabId: string, frame: FramePayload, force = false): void {
+    tabFrames.set(tabId, { ...frame, tabId })
+    if (tabFrames.size > MAX_CACHED_TABS) {
+      const oldest = tabFrames.keys().next().value
+      if (oldest && oldest !== tabId) {
+        tabFrames.delete(oldest)
+        lastThumbPushAt.delete(oldest)
+      }
+    }
+    const now = Date.now()
+    const prev = lastThumbPushAt.get(tabId) || 0
+    if (!force && now - prev < 1400) return
+    lastThumbPushAt.set(tabId, now)
+    const thumb = {
+      tabId,
+      data: frame.data,
+      width: frame.width,
+      height: frame.height,
+      timestamp: frame.timestamp
+    }
+    orca.panels.post('stage.tabThumb', thumb)
+    broadcastPip({ type: 'tabThumb', thumb })
   }
 
   async function updateStatusBar(): Promise<void> {
@@ -505,13 +553,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   const cdp = new CdpPageClient({
     onFrame: (frame) => {
-      lastFrame = frame
+      const tagged: FramePayload = state.activeTabId ? { ...frame, tabId: state.activeTabId } : frame
+      lastFrame = tagged
       state.viewportWidth = frame.width
       state.viewportHeight = frame.height
       state.fps = frame.fps
       state.streaming = true
-      orca.panels.post('stage.frame', frame)
-      broadcastPip({ type: 'frame', frame })
+      orca.panels.post('stage.frame', tagged)
+      broadcastPip({ type: 'frame', frame: tagged })
+      if (state.activeTabId) {
+        cacheAndBroadcastTabThumb(state.activeTabId, tagged)
+      }
     },
     onConsole: (entry) => {
       consoleLogs = [entry, ...consoleLogs].slice(0, MAX_LOG_ITEMS)
@@ -563,7 +615,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       state.browserVersion = browserVersion
       state.lastError = null
       tabs = extTabs
-      orca.panels.post('stage.tabs', { tabs, activeTabId: state.activeTabId })
+      pushTabs(tabs)
       recordAction('system', '主 Chrome 扩展已接入', `${browserVersion} (${extTabs.length} 个标签页)`)
       if (extTabs.length > 0) {
         await attachTabById(extTabs[0].id).catch(() => {})
@@ -593,7 +645,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         state.activeTitle = cur.title
         state.activeUrl = cur.url
       }
-      orca.panels.post('stage.tabs', { tabs, activeTabId: state.activeTabId })
+      pushTabs(tabs)
       pushState()
     },
     onFocusTab: (tabId) => {
@@ -617,7 +669,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function refreshTabs(): Promise<ChromeTabInfo[]> {
     if (!cdp.isConnected) {
       tabs = []
-      orca.panels.post('stage.tabs', { tabs, activeTabId: null })
+      pushTabs(tabs)
       return tabs
     }
     try {
@@ -627,7 +679,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         state.activeTitle = current.title
         state.activeUrl = current.url
       }
-      orca.panels.post('stage.tabs', { tabs, activeTabId: state.activeTabId })
+      pushTabs(tabs)
       return tabs
     } catch {
       return tabs
@@ -638,6 +690,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const list = await refreshTabs()
     const target = list.find((t) => t.id === tabId) || list[0]
     if (!target) throw new Error('Chrome 当前没有可附加的网页标签页')
+    markOperatedTab(target.id)
+    const cached = tabFrames.get(target.id)
+    if (cached) {
+      lastFrame = cached
+      orca.panels.post('stage.frame', cached)
+      broadcastPip({ type: 'frame', frame: cached })
+    }
     await cdp.attachToTab(target, state.streamPreset)
     state.activeTabId = target.id
     state.activeUrl = target.url
@@ -646,7 +705,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     state.viewportWidth = cdp.viewport.width
     state.viewportHeight = cdp.viewport.height
     state.lastError = null
-    orca.panels.post('stage.tabs', { tabs: list, activeTabId: state.activeTabId })
+    pushTabs(list)
     pushState()
     if (state.overlayEnabled) {
       void syncOverlayIfEnabled()
@@ -1145,8 +1204,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     onExtensionSocket: (ws) => extBridge.attachSocket(ws),
     onPipSocket: (ws) => {
       pipClients.add(ws)
-      ws.sendJson({ type: 'state', state: { ...state } })
+      ws.sendJson({ type: 'state', state: { ...state, operatedTabIds: [...state.operatedTabIds] } })
+      ws.sendJson({ type: 'tabs', tabs: [...tabs], activeTabId: state.activeTabId, operatedTabIds: [...state.operatedTabIds] })
       if (lastFrame) ws.sendJson({ type: 'frame', frame: lastFrame })
+      for (const id of state.operatedTabIds.slice(0, 8)) {
+        const f = tabFrames.get(id)
+        if (f) {
+          ws.sendJson({
+            type: 'tabThumb',
+            thumb: { tabId: id, data: f.data, width: f.width, height: f.height, timestamp: f.timestamp }
+          })
+        }
+      }
       ws.onMessage(async (raw) => {
         try {
           const m = JSON.parse(raw) as Record<string, unknown>
@@ -1168,6 +1237,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             resolvePendingHuman('在悬浮小窗点击交还给 AI')
           } else if (m.type === 'focusTab') {
             await focusChromeTab(typeof m.tabId === 'string' ? m.tabId : undefined)
+          } else if (m.type === 'attachTab' && typeof m.tabId === 'string') {
+            await attachTabById(m.tabId)
           } else if (m.type === 'setUiMode' && (m.mode === 'codex' || m.mode === 'pro')) {
             state.uiMode = m.mode
             await orca.storage.set(STORAGE_UI_MODE, state.uiMode).catch(() => {})
@@ -1204,16 +1275,33 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   // Panel request handlers
-  orca.panels.handle('stage.getState', async () => ({
-    state: { ...state },
-    tabs: [...tabs],
-    actions: [...actions],
-    consoleLogs: [...consoleLogs],
-    networkErrors: [...networkErrors],
-    overlayElements: [...overlayElements],
-    recordedSteps: [...recordedSteps],
-    macros: [...savedMacros]
-  }))
+  orca.panels.handle('stage.getState', async () => {
+    setTimeout(() => {
+      if (lastFrame) orca.panels.post('stage.frame', lastFrame)
+      for (const id of state.operatedTabIds.slice(0, 8)) {
+        const f = tabFrames.get(id)
+        if (f) {
+          orca.panels.post('stage.tabThumb', {
+            tabId: id,
+            data: f.data,
+            width: f.width,
+            height: f.height,
+            timestamp: f.timestamp
+          })
+        }
+      }
+    }, 40)
+    return {
+      state: { ...state, operatedTabIds: [...state.operatedTabIds] },
+      tabs: [...tabs],
+      actions: [...actions],
+      consoleLogs: [...consoleLogs],
+      networkErrors: [...networkErrors],
+      overlayElements: [...overlayElements],
+      recordedSteps: [...recordedSteps],
+      macros: [...savedMacros]
+    }
+  })
 
   orca.panels.handle('stage.connect', async (input) => await connectChrome(input?.port))
 

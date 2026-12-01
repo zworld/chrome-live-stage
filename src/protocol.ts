@@ -27,6 +27,7 @@ export interface StageState {
   pipSupported: boolean
   uiMode: UiMode
   activeTabId: string | null
+  operatedTabIds: string[]
   activeUrl: string
   activeTitle: string
   viewportWidth: number
@@ -48,10 +49,19 @@ export interface StageState {
 }
 
 export interface FramePayload {
+  tabId?: string
   data: string // base64 jpeg
   width: number
   height: number
   fps: number
+  timestamp: number
+}
+
+export interface TabThumbPayload {
+  tabId: string
+  data: string
+  width: number
+  height: number
   timestamp: number
 }
 
@@ -217,8 +227,9 @@ declare module 'orca' {
 
   interface PluginPanelEvents {
     'stage.frame': FramePayload
+    'stage.tabThumb': TabThumbPayload
     'stage.state': StageState
-    'stage.tabs': { tabs: ChromeTabInfo[]; activeTabId: string | null }
+    'stage.tabs': { tabs: ChromeTabInfo[]; activeTabId: string | null; operatedTabIds: string[] }
     'stage.aiCursor': AiCursorPayload
     'stage.action': ActionLogEntry
     'stage.console': ConsoleLogEntry

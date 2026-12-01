@@ -114,21 +114,38 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   }
 });
 
+let tabsPushTimer = null;
+function scheduleTabsPush() {
+  if (!connected) return;
+  if (tabsPushTimer) return;
+  tabsPushTimer = setTimeout(async () => {
+    tabsPushTimer = null;
+    if (!connected) return;
+    sendMsg({ type: 'tabs_changed', tabs: await listNormalTabs() });
+  }, 220);
+}
+
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   if (tabId === attachedTabId) {
     attachedTabId = null;
     sendMsg({ type: 'detached', tabId: String(tabId), reason: 'tab_closed' });
   }
-  if (connected) {
-    sendMsg({ type: 'tabs_changed', tabs: await listNormalTabs() });
+  scheduleTabsPush();
+});
+
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+  if (!connected) return;
+  if (changeInfo.status === 'complete' || changeInfo.title || changeInfo.url) {
+    scheduleTabsPush();
   }
 });
 
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
-  if (!connected) return;
-  if (changeInfo.status === 'complete' || changeInfo.title || changeInfo.url) {
-    sendMsg({ type: 'tabs_changed', tabs: await listNormalTabs() });
-  }
+chrome.tabs.onCreated.addListener(() => {
+  scheduleTabsPush();
+});
+
+chrome.tabs.onActivated.addListener(() => {
+  scheduleTabsPush();
 });
 
 async function handleRequest(msg) {

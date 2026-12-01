@@ -457,6 +457,38 @@ export class CdpPageClient {
       everyNthFrame: 1
     })
     this.streaming = true
+
+    // Capture one immediate bootstrap frame if the tab is static and Chrome hasn't repainted yet
+    const tabAtStart = this.activeTabId
+    const sentAtStart = this.lastFrameSentAt
+    setTimeout(() => {
+      if (!this.streaming || !this.isAttached || this.activeTabId !== tabAtStart) return
+      if (this.lastFrameSentAt > sentAtStart) return
+      const trySnap = async (q: number): Promise<string | null> => {
+        const res = (await this.send('Page.captureScreenshot', { format: 'jpeg', quality: q })) as { data?: string }
+        return res?.data || null
+      }
+      void trySnap(Math.min(55, cfg.quality))
+        .then(async (data) => {
+          if (!data || this.activeTabId !== tabAtStart) return
+          let finalData = data
+          if (finalData.length > MAX_FRAME_BASE64_BYTES) {
+            const smaller = await trySnap(32).catch(() => null)
+            if (!smaller || smaller.length > MAX_FRAME_BASE64_BYTES) return
+            finalData = smaller
+          }
+          const now = Date.now()
+          this.lastFrameSentAt = now
+          this.callbacks.onFrame({
+            data: finalData,
+            width: this.lastViewport.width,
+            height: this.lastViewport.height,
+            fps: 1,
+            timestamp: now
+          })
+        })
+        .catch(() => {})
+    }, 180)
   }
 
   async stopScreencast(): Promise<void> {
