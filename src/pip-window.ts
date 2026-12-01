@@ -10,6 +10,9 @@ const execFileAsync = promisify(execFile)
 
 export class MacOsPipManager {
   private child: ChildProcess | null = null
+  private openingPromise: Promise<boolean> | null = null
+  private openEpoch = 0
+  private readonly pidFile = path.join(os.homedir(), '.orca-chrome-stage-pip', 'pip.pid')
   private onStateChange: (open: boolean) => void
   private onLog: (msg: string) => void
 
@@ -22,8 +25,53 @@ export class MacOsPipManager {
     return this.child !== null && !this.child.killed && this.child.exitCode === null
   }
 
+  get isOpeningOrOpen(): boolean {
+    return this.isOpen || this.openingPromise !== null
+  }
+
   get supported(): boolean {
     return process.platform === 'darwin'
+  }
+
+  cleanupStalePid(): void {
+    try {
+      if (!fs.existsSync(this.pidFile)) return
+      const raw = fs.readFileSync(this.pidFile, 'utf8').trim()
+      const pid = Number(raw)
+      if (Number.isInteger(pid) && pid > 1 && pid !== this.child?.pid) {
+        try {
+          process.kill(pid, 'SIGTERM')
+        } catch {
+          // already exited
+        }
+      }
+      fs.rmSync(this.pidFile, { force: true })
+    } catch {
+      // ignore
+    }
+  }
+
+  private writePid(pid: number | undefined): void {
+    if (!pid) return
+    try {
+      fs.mkdirSync(path.dirname(this.pidFile), { recursive: true })
+      fs.writeFileSync(this.pidFile, String(pid), 'utf8')
+    } catch {
+      // ignore
+    }
+  }
+
+  private clearPid(expectedPid?: number): void {
+    try {
+      if (!fs.existsSync(this.pidFile)) return
+      if (expectedPid) {
+        const cur = Number(fs.readFileSync(this.pidFile, 'utf8').trim())
+        if (cur !== expectedPid) return
+      }
+      fs.rmSync(this.pidFile, { force: true })
+    } catch {
+      // ignore
+    }
   }
 
   private resolveSwiftSource(): string {
@@ -53,38 +101,64 @@ export class MacOsPipManager {
 
   async open(pipUrl: string): Promise<boolean> {
     if (this.isOpen) return true
-    const binPath = await this.ensureBinary()
-    const proc = spawn(binPath, [pipUrl], {
-      stdio: 'ignore'
-    })
-    this.child = proc
-    proc.on('exit', () => {
-      if (this.child === proc) {
-        this.child = null
-        this.onStateChange(false)
+    if (this.openingPromise) return await this.openingPromise
+    const epoch = ++this.openEpoch
+    const task = (async (): Promise<boolean> => {
+      const binPath = await this.ensureBinary()
+      // If close() was called while ensureBinary() was in flight, abort immediately.
+      if (epoch !== this.openEpoch) return false
+      this.cleanupStalePid()
+      const proc = spawn(binPath, [pipUrl], {
+        stdio: 'ignore'
+      })
+      this.child = proc
+      this.writePid(proc.pid)
+      proc.on('exit', () => {
+        this.clearPid(proc.pid)
+        if (this.child === proc) {
+          this.child = null
+          this.onStateChange(false)
+        }
+      })
+      proc.on('error', (err) => {
+        this.clearPid(proc.pid)
+        this.onLog(`PiP window error: ${err.message}`)
+        if (this.child === proc) {
+          this.child = null
+          this.onStateChange(false)
+        }
+      })
+      this.onStateChange(true)
+      return true
+    })()
+    this.openingPromise = task
+    try {
+      return await task
+    } finally {
+      if (this.openingPromise === task) {
+        this.openingPromise = null
       }
-    })
-    proc.on('error', (err) => {
-      this.onLog(`PiP window error: ${err.message}`)
-      if (this.child === proc) {
-        this.child = null
-        this.onStateChange(false)
-      }
-    })
-    this.onStateChange(true)
-    return true
+    }
   }
 
   close(): void {
-    if (!this.child) return
-    const proc = this.child
-    this.child = null
-    try {
-      proc.kill('SIGTERM')
-    } catch {
-      // ignore
+    // Always bump epoch so any in-flight open() aborts instead of spawning an orphan window.
+    this.openEpoch += 1
+    const hadChild = Boolean(this.child)
+    if (this.child) {
+      const proc = this.child
+      this.child = null
+      try {
+        proc.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+      this.clearPid(proc.pid)
     }
-    this.onStateChange(false)
+    this.cleanupStalePid()
+    if (hadChild) {
+      this.onStateChange(false)
+    }
   }
 }
 
@@ -696,9 +770,14 @@ function connectWs() {
       if (m.activeTabId !== undefined) state.activeTabId = m.activeTabId;
       renderMultiTabUi();
       updateEmptyState();
+    } else if (m.type === 'close') {
+      nativeCmd('close');
     } else if (m.type === 'state') {
       state = m.state;
       if (Array.isArray(state.operatedTabIds)) operatedTabIds = state.operatedTabIds;
+      if (!state.pipOpen && !state.pipPinned && operatedTabIds.length === 0) {
+        nativeCmd('close');
+      }
       const hasActive = Boolean(state.connected && state.activeTabId && operatedTabIds.length > 0);
       tabChip.textContent = hasActive ? (state.activeTitle || 'Chrome Live Stage') : 'Chrome Live Stage';
       btnJumpTop.disabled = !hasActive;

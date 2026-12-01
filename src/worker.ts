@@ -624,9 +624,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       tabFrames.clear()
       lastThumbPushAt.clear()
       cdp.detach()
-      if (pipManager.isOpen) {
-        pipManager.close()
-      }
+      pipManager.close()
+      state.pipOpen = false
+      broadcastPip({ type: 'close' })
       pushTabs(tabs)
       pushState()
       recordAction('system', '已关闭 AI 小窗', '操作完成，已释放调试连接并清除全部标签标记（真实 Chrome 标签页保留）')
@@ -1091,7 +1091,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     } else {
       markOperatedTab(state.activeTabId)
     }
-    if (!isTestEnv && pipManager.supported && !pipManager.isOpen) {
+    if (!isTestEnv && pipManager.supported && !pipManager.isOpeningOrOpen) {
       void togglePipWindow(true, false).catch(() => {})
     }
   }
@@ -1167,8 +1167,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   async function togglePipWindow(explicitOpen?: boolean, userTriggered = true): Promise<StageState> {
-    const want = typeof explicitOpen === 'boolean' ? explicitOpen : !pipManager.isOpen
+    const want = typeof explicitOpen === 'boolean' ? explicitOpen : !pipManager.isOpeningOrOpen
     if (want) {
+      if (!userTriggered && state.operatedTabIds.length === 0) {
+        return { ...state, operatedTabIds: [...state.operatedTabIds] }
+      }
       if (!mcpBridge.listening) {
         await mcpBridge.start(mcpPort)
         state.mcpListening = true
@@ -1177,12 +1180,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         state.pipPinned = true
         cancelAutoClose()
       }
-      await pipManager.open(mcpBridge.pipUiUrl)
-      recordAction(userTriggered ? 'user' : 'ai', '弹出悬浮小窗', 'macOS 全局置顶画中画已打开')
+      const opened = await pipManager.open(mcpBridge.pipUiUrl)
+      if (opened && !userTriggered && state.operatedTabIds.length === 0) {
+        pipManager.close()
+        broadcastPip({ type: 'close' })
+      } else if (opened) {
+        recordAction(userTriggered ? 'user' : 'ai', '弹出悬浮小窗', 'macOS 全局置顶画中画已打开')
+      }
     } else {
       cancelAutoClose()
       state.pipPinned = false
       pipManager.close()
+      broadcastPip({ type: 'close' })
       recordAction(userTriggered ? 'user' : 'ai', '关闭悬浮小窗', '已收回悬浮小窗')
     }
     state.pipOpen = pipManager.isOpen
@@ -1259,7 +1268,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             tabs = [tab, ...tabs]
           }
           await attachTabById(tab.id)
-          if (!isTestEnv && pipManager.supported && !pipManager.isOpen) {
+          if (!isTestEnv && pipManager.supported && !pipManager.isOpeningOrOpen) {
             void togglePipWindow(true, false).catch(() => {})
           }
           return { tab, activeTabId: state.activeTabId }
@@ -1532,6 +1541,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     onExtensionSocket: (ws) => extBridge.attachSocket(ws),
     onPipSocket: (ws) => {
       pipClients.add(ws)
+      if (!pipManager.isOpeningOrOpen && !state.pipOpen && !state.pipPinned && state.operatedTabIds.length === 0) {
+        ws.sendJson({ type: 'close' })
+      }
       ws.sendJson({ type: 'state', state: { ...state, operatedTabIds: [...state.operatedTabIds] } })
       ws.sendJson({ type: 'tabs', tabs: [...tabs], activeTabId: state.activeTabId, operatedTabIds: [...state.operatedTabIds] })
       if (lastFrame) ws.sendJson({ type: 'frame', frame: lastFrame })
@@ -1596,6 +1608,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   const isTestEnv = Boolean(process.env.NODE_TEST_CONTEXT || process.env.ORCA_PLUGIN_TEST)
   if (!isTestEnv) {
+    // Clean up any orphaned native PiP process left behind from a previous reload/crash.
+    pipManager.cleanupStalePid()
     try {
       await mcpBridge.start(mcpPort)
       state.mcpListening = true

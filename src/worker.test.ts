@@ -4,7 +4,7 @@ import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import { stripOrcaTitlePrefix } from './cdp-client'
 import { ChromeExtensionBridge } from './extension-bridge'
 import { LocalMcpBridge } from './mcp-server'
-import { renderPipHtml } from './pip-window'
+import { MacOsPipManager, renderPipHtml } from './pip-window'
 import * as worker from './worker'
 import type { SimpleWsClient } from './ws-server'
 
@@ -217,6 +217,30 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.ok(html.includes('layoutStageBox'))
     assert.ok(html.includes('__onPipResize'))
     assert.ok(html.includes('white-space: pre-line'))
+    assert.ok(html.includes("m.type === 'close'"))
+  })
+
+  test('MacOsPipManager aborts in-flight open when close() is called before spawn', async () => {
+    const states: boolean[] = []
+    const mgr = new MacOsPipManager({
+      onStateChange: (open) => states.push(open),
+      onLog: () => {}
+    })
+    let resolveBin!: (v: string) => void
+    mgr.ensureBinary = () =>
+      new Promise<string>((resolve) => {
+        resolveBin = resolve
+      })
+
+    const opening = mgr.open('http://127.0.0.1:19222/pip-ui')
+    assert.equal(mgr.isOpeningOrOpen, true)
+    mgr.close()
+    resolveBin('/nonexistent/binary')
+    const opened = await opening
+    assert.equal(opened, false)
+    assert.equal(mgr.isOpen, false)
+    assert.equal(mgr.isOpeningOrOpen, false)
+    assert.equal(states.includes(true), false)
   })
 
   test('LocalMcpBridge exposes 22 tools, HEAD /health & /pip-ui, chrome_close_tab, and WS upgrade', async () => {
