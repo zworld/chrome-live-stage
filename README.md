@@ -1,7 +1,7 @@
 # Chrome Live Stage (`orca-plugin`) — v0.3.0
 
 > 在 Orca 侧边小屏或 **macOS 全局置顶可拖拽悬浮 PiP 小窗** 实时直播并双向操控真实 Google Chrome。
-> 兼具 **Codex 极简流光与多 Tab 小窗墙** 与 **Pro 专业排障模式**，只展示 AI 正在操作的标签页、操作完毕自动收起小窗（保留真实浏览器标签页），提供 **双击跳转真实 Chrome**、**主 Chrome MV3 扩展零重启直连** 与 **21 工具跨 Agent MCP 桥接**。
+> 兼具 **Codex 极简流光与多 Tab 小窗墙** 与 **Pro 专业排障模式**，只展示 AI 正在操作的标签页、操作完毕自动收起小窗（保留真实浏览器标签页），提供 **双击跳转真实 Chrome**、**主 Chrome MV3 扩展零重启直连** 与 **22 工具跨 Agent MCP 桥接**。
 
 ## 实机交互效果（v0.3.0）
 
@@ -47,8 +47,8 @@ orca plugin dev load /path/to/chrome-live-stage
   - `chrome_navigate` / `chrome_snapshot` / `chrome_click` / `chrome_type` / `chrome_eval` / `chrome_screenshot` 等核心 MCP 工具支持可选 `tabId` 参数，跨标签页精准操作。
 - **录制 / 回放 / Playwright 导出 + 多端视口 + 排障诊断包**：
   - 支持自适应 / 桌面 (`1440×900`) / 平板 (`820×1180`) / 手机 (`390×844`) 视口模拟、多标签页网格视图、演示投屏隐私模糊遮罩、录制保存与导出 Playwright `.spec.mjs`，以及一键复制包含 URL / Console / Network 异常的 Markdown 诊断包。
-- **内置 21 工具 Streamable HTTP MCP 桥接 (`http://127.0.0.1:19222/mcp`)**：
-  - 通过 `contributes.mcpServers` 自动暴露给 Orca 中的所有 Agent（Antigravity / Codex / Claude / Cursor 等），支持 `chrome_open_pip`、`chrome_focus_tab`、`chrome_finish_session`、`chrome_screenshot`（真 PNG）、`chrome_request_human`、`chrome_set_viewport`、`chrome_diagnostics` 等 21 个工具。
+- **内置 22 工具 Streamable HTTP MCP 桥接 (`http://127.0.0.1:19222/mcp`)**：
+  - 通过 `contributes.mcpServers` 自动暴露给 Orca 中的所有 Agent（Antigravity / Codex / Claude / Cursor 等），支持 `chrome_open_pip`、`chrome_focus_tab`、`chrome_close_tab`、`chrome_finish_session`、`chrome_screenshot`（真 PNG）、`chrome_request_human`、`chrome_set_viewport`、`chrome_diagnostics` 等 22 个工具。
 
 ## 连接真实 Chrome 的三种方式
 

@@ -9,26 +9,52 @@ final class PipPanel: NSPanel {
 @MainActor
 final class PipDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler {
     var panel: PipPanel!
+    var webView: WKWebView!
     let targetURL: URL
     var expanded = false
+    private let frameDefaultsKey = "com.orca.chromeLiveStage.pipFrameV1"
 
     init(url: URL) {
         self.targetURL = url
         super.init()
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
-
+    private func loadInitialRect() -> NSRect {
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        if let saved = UserDefaults.standard.string(forKey: frameDefaultsKey) {
+            let r = NSRectFromString(saved)
+            if r.width >= 310 && r.height >= 230 {
+                // Ensure the saved rect intersects at least one visible screen
+                let visible = NSScreen.screens.contains { $0.visibleFrame.intersects(r) }
+                if visible {
+                    return r
+                }
+            }
+        }
         let width: CGFloat = 468
         let height: CGFloat = 356
         let origin = NSPoint(
             x: screenFrame.maxX - width - 24,
             y: screenFrame.minY + 28
         )
-        let rect = NSRect(origin: origin, size: NSSize(width: width, height: height))
+        return NSRect(origin: origin, size: NSSize(width: width, height: height))
+    }
 
+    private func saveFrame() {
+        guard let p = panel else { return }
+        UserDefaults.standard.set(NSStringFromRect(p.frame), forKey: frameDefaultsKey)
+    }
+
+    private func syncExpandUi() {
+        guard let p = panel, let wv = webView else { return }
+        expanded = p.frame.width >= 560 || p.frame.height >= 420
+        wv.evaluateJavaScript("window.__onPipResize && window.__onPipResize(\(expanded ? "true" : "false"))", completionHandler: nil)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+
+        let rect = loadInitialRect()
         let style: NSWindow.StyleMask = [
             .titled,
             .closable,
@@ -60,18 +86,29 @@ final class PipDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         config.userContentController = contentController
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
 
-        let webView = WKWebView(frame: p.contentView!.bounds, configuration: config)
-        webView.autoresizingMask = [.width, .height]
-        webView.setValue(false, forKey: "drawsBackground")
-        webView.load(URLRequest(url: targetURL))
+        let wv = WKWebView(frame: p.contentView!.bounds, configuration: config)
+        wv.autoresizingMask = [.width, .height]
+        wv.setValue(false, forKey: "drawsBackground")
+        wv.load(URLRequest(url: targetURL))
 
         p.contentView?.wantsLayer = true
         p.contentView?.layer?.cornerRadius = 14
         p.contentView?.layer?.masksToBounds = true
-        p.contentView?.addSubview(webView)
+        p.contentView?.addSubview(wv)
 
         self.panel = p
+        self.webView = wv
+        self.expanded = rect.width >= 560 || rect.height >= 420
         p.orderFrontRegardless()
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        saveFrame()
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        saveFrame()
+        syncExpandUi()
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -81,6 +118,7 @@ final class PipDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 panel.performDrag(with: event)
             }
         } else if cmd == "close" {
+            saveFrame()
             panel.close()
         } else if cmd == "toggleExpand" {
             expanded.toggle()
@@ -93,10 +131,13 @@ final class PipDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             nextX = max(screenFrame.minX + 12, min(nextX, screenFrame.maxX - targetW - 12))
             nextY = max(screenFrame.minY + 12, min(nextY, screenFrame.maxY - targetH - 12))
             panel.setFrame(NSRect(x: nextX, y: nextY, width: targetW, height: targetH), display: true, animate: true)
+            saveFrame()
+            syncExpandUi()
         }
     }
 
     func windowWillClose(_ notification: Notification) {
+        saveFrame()
         NSApp.terminate(nil)
     }
 }

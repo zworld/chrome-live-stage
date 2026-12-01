@@ -98,15 +98,20 @@ export class LocalMcpBridge {
     const server = http.createServer(async (req, res) => {
       const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${this.port}`)
 
-      if (req.method === 'GET' && reqUrl.pathname === '/health') {
+      if ((req.method === 'GET' || req.method === 'HEAD') && reqUrl.pathname === '/health') {
+        if (req.method === 'HEAD') {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+          return res.end()
+        }
         return sendJson(res, 200, { ok: true, status: this.handlers.getStatus() })
       }
 
-      if (req.method === 'GET' && reqUrl.pathname === '/pip-ui') {
+      if ((req.method === 'GET' || req.method === 'HEAD') && reqUrl.pathname === '/pip-ui') {
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store'
         })
+        if (req.method === 'HEAD') return res.end()
         return res.end(renderPipHtml(this.port))
       }
 

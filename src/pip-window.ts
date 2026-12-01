@@ -103,6 +103,7 @@ export function renderPipHtml(mcpPort: number): string {
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
     user-select: none;
   }
+  button:focus-visible { outline: 2px solid #60a5fa; outline-offset: 1px; }
   .pip-shell {
     position: relative; width: 100vw; height: 100vh;
     display: flex; flex-direction: column;
@@ -127,10 +128,10 @@ export function renderPipHtml(mcpPort: number): string {
 
   /* Native Draggable Codex Top Strip */
   .top-bar {
-    height: 29px; flex-shrink: 0;
-    display: flex; align-items: center; gap: 6px;
-    padding: 0 8px;
-    background: rgba(15, 20, 30, 0.94);
+    height: 28px; flex-shrink: 0;
+    display: flex; align-items: center; gap: 5px;
+    padding: 0 7px;
+    background: rgba(15, 20, 30, 0.96);
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     cursor: grab;
   }
@@ -159,49 +160,53 @@ export function renderPipHtml(mcpPort: number): string {
     display: inline-flex; align-items: center; gap: 3px;
     transition: background 0.14s ease, border-color 0.14s ease;
   }
-  .hbtn:hover { background: rgba(59, 130, 246, 0.35); border-color: rgba(96, 165, 250, 0.6); color: #fff; }
+  .hbtn:hover:not(:disabled) { background: rgba(59, 130, 246, 0.35); border-color: rgba(96, 165, 250, 0.6); color: #fff; }
+  .hbtn:disabled { opacity: 0.38; cursor: not-allowed; }
   .hbtn.active { background: #2563eb; border-color: #3b82f6; color: #fff; }
   .hbtn.close-btn:hover { background: rgba(239, 68, 68, 0.45); border-color: rgba(248, 113, 113, 0.7); }
 
-  /* Main Live Stage */
+  /* Main Live Stage: mathematically aspect-fitted, zero vertical clipping */
   .stage-area {
     position: relative; flex: 1; min-height: 0;
     display: flex; align-items: center; justify-content: center;
     background: #0b0e14; overflow: hidden;
-    padding: 6px;
+    padding: 6px 6px 40px 6px;
   }
   .stage {
-    position: relative; max-width: 100%; max-height: 100%;
-    display: inline-flex; align-items: center; justify-content: center;
+    position: relative;
+    display: flex; align-items: center; justify-content: center;
     border-radius: 7px; overflow: hidden;
     cursor: grab;
+    max-width: 100%; max-height: 100%;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
   }
+  .stage.is-empty { box-shadow: none; width: 100% !important; height: 100% !important; }
   .pip-shell.paused .stage { cursor: default; }
   #frameImg {
-    display: block; max-width: 100%; max-height: 100%;
+    display: block; width: 100%; height: 100%;
     object-fit: contain; pointer-events: none;
     border-radius: 7px;
   }
   .empty {
-    font-size: 11.5px; color: #94a3b8; text-align: center; padding: 18px; line-height: 1.6;
+    font-size: 11.5px; color: #94a3b8; text-align: center; padding: 14px; line-height: 1.55;
   }
 
   /* Codex Multi-Tab Wall (Overlay when ⊞ toggled) */
   .wall-area {
     display: none; flex: 1; min-height: 0; overflow-y: auto;
     padding: 8px; gap: 8px;
-    grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
     align-content: start;
     background: #0b0e14;
   }
   .wall-area.show { display: grid; }
   .stage-area.hidden { display: none; }
 
-  /* Codex Mini-Tab Strip (shown automatically when multiple tabs are operated) */
+  /* Codex Mini-Tab Strip (shown ONLY when >=2 AI-operated tabs exist) */
   .tab-rail {
     display: none; flex-shrink: 0;
-    gap: 6px; padding: 5px 7px 6px;
-    background: rgba(15, 20, 30, 0.92);
+    gap: 6px; padding: 4px 7px 5px;
+    background: rgba(15, 20, 30, 0.94);
     border-top: 1px solid rgba(255,255,255,0.08);
     overflow-x: auto; align-items: center;
   }
@@ -253,6 +258,20 @@ export function renderPipHtml(mcpPort: number): string {
   .mini-card.ai-active .mini-dot { background: #60a5fa; animation: pulse 1s infinite; }
   .mini-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+  /* Compact single-row tab pill rail on short PiP heights (<300px) so viewport always gets >=75% height */
+  @media (max-height: 300px) {
+    .stage-area { padding: 4px 4px 34px 4px; }
+    .tab-rail { padding: 3px 6px; }
+    .tab-rail .mini-card { width: auto; max-width: 118px; border-radius: 999px; }
+    .tab-rail .mini-card-in { border-radius: 999px; }
+    .tab-rail .mini-thumb { display: none; }
+    .tab-rail .mini-meta { padding: 2px 7px; font-size: 9.5px; }
+    .pill { bottom: 5px; padding: 3px 6px 3px 8px; }
+  }
+  @media (max-width: 340px) {
+    .hbtn .lbl-full { display: none; }
+  }
+
   .ai-box {
     position: absolute; pointer-events: none;
     border: 2px solid #3b82f6; background: rgba(59,130,246,0.18);
@@ -276,36 +295,37 @@ export function renderPipHtml(mcpPort: number): string {
     border: 1px solid rgba(96,165,250,0.7); font-size: 10px; font-weight: 600;
   }
   .pill {
-    position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%);
-    z-index: 25; display: flex; align-items: center; gap: 6px;
-    max-width: calc(100% - 16px);
+    position: absolute; bottom: 7px; left: 50%; transform: translateX(-50%);
+    z-index: 25; display: flex; align-items: center; gap: 5px;
+    max-width: calc(100% - 14px);
     padding: 4px 7px 4px 9px; border-radius: 999px;
-    background: rgba(15, 23, 42, 0.88);
+    background: rgba(15, 23, 42, 0.9);
     border: 1px solid rgba(255, 255, 255, 0.14);
     backdrop-filter: blur(12px);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
     font-size: 10.5px; cursor: grab;
   }
+  .pill.hidden { display: none; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: #10b981; flex-shrink: 0; }
   .dot.paused { background: #f59e0b; }
   .dot.busy { background: #3b82f6; animation: pulse 1s infinite; }
   .pill-text {
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    max-width: 190px; font-weight: 500; color: #f8fafc;
+    min-width: 0; flex: 1; font-weight: 500; color: #f8fafc;
   }
   .pbtn {
     border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.1);
     color: #fff; border-radius: 999px; padding: 2.5px 8px;
-    font-size: 10px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    font-size: 10px; font-weight: 600; cursor: pointer; white-space: nowrap; flex-shrink: 0;
   }
   .pbtn:hover { background: rgba(59,130,246,0.45); border-color: rgba(96,165,250,0.65); }
   .pbtn.resume { background: #10b981; border-color: #059669; }
   .pbtn.warn { background: rgba(245,158,11,0.25); border-color: #f59e0b; color: #fde68a; }
   .toast {
-    position: absolute; top: 36px; left: 50%; transform: translateX(-50%);
+    position: absolute; top: 34px; left: 50%; transform: translateX(-50%);
     z-index: 35; padding: 4px 10px; border-radius: 999px;
     background: rgba(15, 23, 42, 0.94); border: 1px solid rgba(96,165,250,0.45);
-    color: #f8fafc; font-size: 10.5px; font-weight: 600;
+    color: #f8fafc; font-size: 10px; font-weight: 600;
     opacity: 0; pointer-events: none; transition: opacity 0.18s ease;
     white-space: nowrap;
   }
@@ -322,35 +342,34 @@ export function renderPipHtml(mcpPort: number): string {
 <body>
 <div id="shell" class="pip-shell">
   <div class="pip-inner">
-    <div id="topBar" class="top-bar" title="按住此处可拖动悬浮小窗，双击标题可跳转真实 Chrome 标签页">
-      <span class="grip">⋮⋮</span>
+    <div id="topBar" class="top-bar" title="按住此处拖动悬浮小窗，双击标题跳转真实 Chrome">
+      <span class="grip" aria-hidden="true">⋮⋮</span>
       <span id="hdrDot" class="hdr-dot"></span>
       <span id="tabChip" class="tab-chip">Chrome Live Stage</span>
-      <button id="btnWall" class="hbtn" title="切换多标签小窗平铺视图" style="display:none">⊞ 0</button>
-      <button id="btnJumpTop" class="hbtn" title="跳转到真实 Chrome 中正在操作的标签页">↗ 跳转</button>
-      <button id="btnExpand" class="hbtn" title="放大 / 还原小窗尺寸">⤢</button>
-      <button id="btnClose" class="hbtn close-btn" title="关闭悬浮小窗">×</button>
+      <button id="btnWall" class="hbtn" aria-label="切换多标签小窗视图" title="切换多标签小窗平铺视图" style="display:none">⊞ 0</button>
+      <button id="btnJumpTop" class="hbtn" aria-label="跳转到真实 Chrome 标签页" title="跳转到真实 Chrome 中正在操作的标签页" disabled>↗<span class="lbl-full"> 跳转</span></button>
+      <button id="btnExpand" class="hbtn" aria-label="放大或还原悬浮小窗" title="放大 / 还原小窗尺寸">⤢</button>
+      <button id="btnClose" class="hbtn close-btn" aria-label="关闭悬浮小窗" title="关闭悬浮小窗">×</button>
     </div>
 
     <div id="toast" class="toast"></div>
 
     <div id="stageArea" class="stage-area">
-      <div id="stage" class="stage" title="观看态：拖拽可挪动小窗，双击跳转 Chrome，滚轮直控页面">
-        <img id="frameImg" style="display:none" decoding="async" />
-        <div id="empty" class="empty">正在连接 Orca Chrome Live Stage…<br/>AI 开始操作 Chrome 时自动同步画面</div>
+      <div id="stage" class="stage is-empty" title="观看态：拖拽挪动小窗，双击跳转 Chrome，滚轮只读滚动">
+        <img id="frameImg" style="display:none" decoding="async" alt="Chrome Live Stage" />
+        <div id="empty" class="empty">正在连接 Orca Chrome Live Stage…</div>
         <div id="aiBox" class="ai-box"></div>
         <div id="aiDot" class="ai-dot">
           <div class="ai-dot-c"></div>
           <div id="aiDotLbl" class="ai-dot-lbl">AI</div>
         </div>
-        <input id="ime" autocomplete="off" />
+        <input id="ime" autocomplete="off" aria-label="Chrome 键盘输入代理" />
       </div>
-      <div id="pill" class="pill" title="按住空白处也可拖动悬浮小窗">
+      <div id="pill" class="pill hidden" title="按住空白处也可拖动悬浮小窗">
         <span id="dot" class="dot"></span>
         <span id="pillText" class="pill-text">拖拽挪窗 · 双击跳 Chrome</span>
-        <button id="btnPin" class="pbtn" style="display:none" title="固定悬浮窗不自动关闭">📌 固定</button>
-        <button id="btnJump" class="pbtn" title="跳转到真实 Chrome 正在操作的标签页">↗ 跳转</button>
-        <button id="btnAction" class="pbtn">✋ 接管</button>
+        <button id="btnPin" class="pbtn" style="display:none" aria-label="固定悬浮窗" title="固定悬浮窗不自动关闭">📌 固定</button>
+        <button id="btnAction" class="pbtn" aria-label="切换人工接管">✋ 接管</button>
       </div>
     </div>
 
@@ -360,6 +379,7 @@ export function renderPipHtml(mcpPort: number): string {
 </div>
 <script>
 let ws = null;
+let wsConnected = false;
 const shell = document.getElementById('shell');
 const topBar = document.getElementById('topBar');
 const hdrDot = document.getElementById('hdrDot');
@@ -378,7 +398,6 @@ const pill = document.getElementById('pill');
 const dot = document.getElementById('dot');
 const pillText = document.getElementById('pillText');
 const btnPin = document.getElementById('btnPin');
-const btnJump = document.getElementById('btnJump');
 const btnAction = document.getElementById('btnAction');
 const aiBox = document.getElementById('aiBox');
 const aiDot = document.getElementById('aiDot');
@@ -386,7 +405,7 @@ const aiDotLbl = document.getElementById('aiDotLbl');
 const stage = document.getElementById('stage');
 const ime = document.getElementById('ime');
 
-let state = { viewportWidth: 1280, viewportHeight: 800, aiPaused: false, humanRequestReason: null, activeTabId: null, operatedTabIds: [], pipPinned: false, autoCloseCountdownSec: null };
+let state = { connected: false, viewportWidth: 1280, viewportHeight: 800, aiPaused: false, humanRequestReason: null, activeTabId: null, operatedTabIds: [], pipPinned: false, autoCloseCountdownSec: null };
 let tabs = [];
 let operatedTabIds = [];
 const thumbs = new Map();
@@ -398,11 +417,16 @@ let rafId = null;
 let hideTimer = null;
 let toastTimer = null;
 let composing = false;
+let lastRenderedTabId = null;
+
+window.__onPipResize = (isExpanded) => {
+  btnExpand.textContent = isExpanded ? '⤡' : '⤢';
+  btnExpand.title = isExpanded ? '还原紧凑小窗尺寸' : '放大悬浮小窗';
+  layoutStageBox();
+};
 
 function nativeCmd(cmd) {
-  try {
-    window.webkit?.messageHandlers?.pipWindow?.postMessage(cmd);
-  } catch {}
+  try { window.webkit?.messageHandlers?.pipWindow?.postMessage(cmd); } catch {}
 }
 
 function showToast(msg) {
@@ -417,6 +441,7 @@ function send(msg) {
 }
 
 function jumpToChrome(tabId) {
+  if (!state.activeTabId && !tabId) return;
   send({ type: 'focusTab', ...(tabId ? { tabId } : {}) });
   showToast('↗ 已跳转到真实 Chrome 标签页');
 }
@@ -425,8 +450,37 @@ function esc(s) {
   return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
+function layoutStageBox() {
+  if (frameImg.style.display === 'none') {
+    stage.classList.add('is-empty');
+    return;
+  }
+  stage.classList.remove('is-empty');
+  const cs = getComputedStyle(stageArea);
+  const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+  const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+  const availW = Math.max(40, stageArea.clientWidth - padX);
+  const availH = Math.max(40, stageArea.clientHeight - padY);
+  const natW = frameImg.naturalWidth || state.viewportWidth || 1280;
+  const natH = frameImg.naturalHeight || state.viewportHeight || 800;
+  const ar = Math.max(0.2, natW / Math.max(1, natH));
+  let w = availW;
+  let h = Math.round(w / ar);
+  if (h > availH) {
+    h = availH;
+    w = Math.round(h * ar);
+  }
+  stage.style.width = Math.max(40, w) + 'px';
+  stage.style.height = Math.max(40, h) + 'px';
+}
+
+if (typeof ResizeObserver !== 'undefined') {
+  new ResizeObserver(() => layoutStageBox()).observe(stageArea);
+}
+window.addEventListener('resize', layoutStageBox);
+frameImg.onload = layoutStageBox;
+
 function getOrderedStageTabs() {
-  // Strictly show ONLY tabs AI is actively operating on (never unrelated Chrome tabs!)
   const byId = new Map(tabs.map((t) => [t.id, t]));
   const ordered = [];
   const seen = new Set();
@@ -449,11 +503,11 @@ function patchCards(container, list, isWall) {
     container.innerHTML = list.map((t) => {
       let host = t.url || '';
       try { host = new URL(t.url).hostname || host; } catch {}
-      const label = (t.title && t.title !== t.url ? t.title : host).slice(0, 22);
+      const label = t.title && t.title !== t.url ? t.title : host;
       return '<div class="mini-card" data-tab-id="' + esc(t.id) + '" title="单击切换小屏 · 双击跳回 Chrome：' + esc(t.title || t.url) + '">' +
         '<div class="mini-card-in">' +
-          '<div class="mini-thumb"><span class="mini-ph">' + esc(host.slice(0, 18) || 'Tab') + '</span><img style="display:none" decoding="async" />' +
-            '<div class="mini-acts"><button class="mini-jump" data-jump-id="' + esc(t.id) + '" title="跳转到此 Chrome 标签页">↗</button><button class="mini-jump mini-close" data-close-id="' + esc(t.id) + '" title="关闭此小窗">×</button></div>' +
+          '<div class="mini-thumb"><span class="mini-ph">' + esc(host || 'Tab') + '</span><img style="display:none" decoding="async" alt="" />' +
+            '<div class="mini-acts"><button class="mini-jump" data-jump-id="' + esc(t.id) + '" aria-label="跳转标签页" title="跳转到此 Chrome 标签页">↗</button><button class="mini-jump mini-close" data-close-id="' + esc(t.id) + '" aria-label="关闭此小窗" title="关闭此小窗">×</button></div>' +
           '</div>' +
           '<div class="mini-meta"><span class="mini-dot"></span><span class="mini-title">' + esc(label) + '</span></div>' +
         '</div>' +
@@ -462,23 +516,42 @@ function patchCards(container, list, isWall) {
 
     container.querySelectorAll('.mini-card').forEach((el) => {
       const id = el.getAttribute('data-tab-id');
+      let clickTimer = null;
       el.onclick = (e) => {
         const j = e.target.getAttribute?.('data-jump-id');
         if (j) { e.stopPropagation(); jumpToChrome(j); return; }
         const c = e.target.getAttribute?.('data-close-id');
         if (c) { e.stopPropagation(); send({ type: 'releaseTab', tabId: c }); return; }
-        if (id) {
+        if (!id) return;
+        clearTimeout(clickTimer);
+        clickTimer = setTimeout(() => {
+          clickTimer = null;
           const cached = thumbs.get(id);
-          if (cached) { frameImg.src = 'data:image/jpeg;base64,' + cached; frameImg.style.display = 'block'; empty.style.display = 'none'; }
+          if (cached) {
+            frameImg.src = 'data:image/jpeg;base64,' + cached;
+            frameImg.style.display = 'block';
+            empty.style.display = 'none';
+            layoutStageBox();
+          } else {
+            frameImg.style.display = 'none';
+            frameImg.removeAttribute('src');
+            empty.textContent = '正在加载标签页画面…';
+            empty.style.display = 'block';
+            layoutStageBox();
+          }
           send({ type: 'attachTab', tabId: id });
           if (wallOpen) { wallOpen = false; renderMultiTabUi(); }
-        }
+        }, 200);
       };
-      el.ondblclick = (e) => { e.stopPropagation(); if (id) jumpToChrome(id); };
+      el.ondblclick = (e) => {
+        e.stopPropagation();
+        clearTimeout(clickTimer);
+        clickTimer = null;
+        if (id) jumpToChrome(id);
+      };
     });
   }
 
-  // Fast in-place patch (zero DOM rebuild on frame/state ticks)
   for (const t of list) {
     const card = container.querySelector('[data-tab-id="' + CSS.escape(t.id) + '"]');
     if (!card) continue;
@@ -486,6 +559,13 @@ function patchCards(container, list, isWall) {
     const isAiAct = isAct && Boolean(state.aiBusy) && !state.aiPaused;
     card.classList.toggle('active', isAct);
     card.classList.toggle('ai-active', isAiAct);
+    const titleEl = card.querySelector('.mini-title');
+    if (titleEl) {
+      let host = t.url || '';
+      try { host = new URL(t.url).hostname || host; } catch {}
+      const nextLabel = t.title && t.title !== t.url ? t.title : host;
+      if (titleEl.textContent !== nextLabel) titleEl.textContent = nextLabel;
+    }
     const thumb = thumbs.get(t.id);
     if (thumb) {
       const img = card.querySelector('img');
@@ -522,6 +602,7 @@ function renderMultiTabUi() {
     if (railKey) { railKey = ''; tabRail.innerHTML = ''; }
     if (wallKey) { wallKey = ''; wallArea.innerHTML = ''; }
   }
+  layoutStageBox();
 }
 
 function paintFrame(f) {
@@ -532,14 +613,63 @@ function paintFrame(f) {
     const cur = pendingFrame;
     pendingFrame = null;
     if (!cur) return;
+    if (cur.tabId && state.activeTabId && cur.tabId !== state.activeTabId) {
+      thumbs.set(cur.tabId, cur.data);
+      renderMultiTabUi();
+      return;
+    }
     frameImg.src = 'data:image/jpeg;base64,' + cur.data;
     frameImg.style.display = 'block';
     empty.style.display = 'none';
     state.viewportWidth = cur.width;
     state.viewportHeight = cur.height;
     const tid = cur.tabId || state.activeTabId;
-    if (tid) thumbs.set(tid, cur.data);
+    if (tid) {
+      lastRenderedTabId = tid;
+      thumbs.set(tid, cur.data);
+    }
+    layoutStageBox();
   });
+}
+
+function updateEmptyState() {
+  if (!wsConnected) {
+    frameImg.style.display = 'none';
+    empty.textContent = '连接已断开，正在自动重连 Orca…';
+    empty.style.display = 'block';
+    layoutStageBox();
+    return;
+  }
+  if (!state.connected) {
+    frameImg.style.display = 'none';
+    empty.textContent = '尚未连接 Chrome\\n请在 Orca 小屏中连接主 Chrome 扩展';
+    empty.style.display = 'block';
+    layoutStageBox();
+    return;
+  }
+  if (!state.activeTabId || operatedTabIds.length === 0) {
+    frameImg.style.display = 'none';
+    frameImg.removeAttribute('src');
+    lastRenderedTabId = null;
+    empty.textContent = '✨ 已就绪 · 等待 AI 操作浏览器\\n仅展示 AI 正在操作的标签页';
+    empty.style.display = 'block';
+    layoutStageBox();
+  } else if (lastRenderedTabId !== state.activeTabId) {
+    const cached = thumbs.get(state.activeTabId);
+    if (cached) {
+      frameImg.src = 'data:image/jpeg;base64,' + cached;
+      frameImg.style.display = 'block';
+      empty.style.display = 'none';
+      lastRenderedTabId = state.activeTabId;
+      layoutStageBox();
+    } else {
+      frameImg.style.display = 'none';
+      frameImg.removeAttribute('src');
+      empty.textContent = '正在加载标签页画面…';
+      empty.style.display = 'block';
+      layoutStageBox();
+    }
+  }
 }
 
 function connectWs() {
@@ -549,6 +679,9 @@ function connectWs() {
     setTimeout(connectWs, 1200);
     return;
   }
+  ws.onopen = () => {
+    wsConnected = true;
+  };
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
     if (m.type === 'frame') {
@@ -559,17 +692,22 @@ function connectWs() {
     } else if (m.type === 'tabs') {
       tabs = Array.isArray(m.tabs) ? m.tabs : [];
       if (Array.isArray(m.operatedTabIds)) operatedTabIds = m.operatedTabIds;
-      if (m.activeTabId) state.activeTabId = m.activeTabId;
+      if (m.activeTabId !== undefined) state.activeTabId = m.activeTabId;
       renderMultiTabUi();
+      updateEmptyState();
     } else if (m.type === 'state') {
       state = m.state;
       if (Array.isArray(state.operatedTabIds)) operatedTabIds = state.operatedTabIds;
-      tabChip.textContent = (state.activeTitle || 'Chrome Live Stage').slice(0, 32);
+      const hasActive = Boolean(state.connected && state.activeTabId && operatedTabIds.length > 0);
+      tabChip.textContent = hasActive ? (state.activeTitle || 'Chrome Live Stage') : 'Chrome Live Stage';
+      btnJumpTop.disabled = !hasActive;
+      pill.classList.toggle('hidden', !hasActive);
+
       const isBusy = Boolean(state.aiBusy) && !state.aiPaused;
       shell.classList.toggle('ai-busy', isBusy);
       shell.classList.toggle('paused', Boolean(state.aiPaused));
       hdrDot.className = 'hdr-dot' + (state.aiPaused ? ' paused' : isBusy ? ' busy' : '');
-      const showPin = Boolean(typeof state.autoCloseCountdownSec === 'number' || state.pipPinned);
+      const showPin = Boolean(hasActive && (typeof state.autoCloseCountdownSec === 'number' || state.pipPinned));
       btnPin.style.display = showPin ? 'inline-block' : 'none';
       btnPin.textContent = state.pipPinned ? '📌 已固定' : '📌 固定';
       if (state.humanRequestReason) {
@@ -589,23 +727,29 @@ function connectWs() {
         btnAction.textContent = '✋ 接管';
       } else if (typeof state.autoCloseCountdownSec === 'number') {
         dot.className = 'dot';
-        pillText.textContent = '已完成 · ' + state.autoCloseCountdownSec + 's后关闭';
+        pillText.textContent = '已完成 · ' + state.autoCloseCountdownSec + 's 后收起';
         btnAction.className = 'pbtn';
         btnAction.textContent = '✋ 接管';
       } else {
         dot.className = 'dot';
-        pillText.textContent = state.connected ? '拖窗挪动 · 双击跳 Chrome' : '未连接 Chrome';
+        pillText.textContent = '拖拽挪窗 · 双击跳 Chrome';
         btnAction.className = 'pbtn';
         btnAction.textContent = '✋ 接管';
       }
       renderMultiTabUi();
+      updateEmptyState();
     } else if (m.type === 'aiCursor') {
-      const r = frameImg.getBoundingClientRect();
+      const r = stage.getBoundingClientRect();
       if (!r.width || !r.height) return;
       const sx = r.width / Math.max(1, m.cursor.width);
       const sy = r.height / Math.max(1, m.cursor.height);
-      aiDot.style.left = Math.max(10, Math.min(r.width - 12, m.cursor.x * sx)) + 'px';
-      aiDot.style.top = Math.max(10, Math.min(r.height - 14, m.cursor.y * sy)) + 'px';
+      const px = Math.max(10, Math.min(r.width - 12, m.cursor.x * sx));
+      const py = Math.max(10, Math.min(r.height - 14, m.cursor.y * sy));
+      aiDot.style.left = px + 'px';
+      aiDot.style.top = py + 'px';
+      aiDotLbl.style.left = px > r.width * 0.56 ? 'auto' : '14px';
+      aiDotLbl.style.right = px > r.width * 0.56 ? '14px' : 'auto';
+      aiDotLbl.style.top = py < 20 ? '10px' : '-4px';
       aiDotLbl.textContent = '🤖 ' + m.cursor.label;
       aiDot.classList.add('show');
       if (m.cursor.box) {
@@ -619,11 +763,14 @@ function connectWs() {
       hideTimer = setTimeout(() => { aiDot.classList.remove('show'); aiBox.classList.remove('show'); }, 2200);
     }
   };
-  ws.onclose = () => setTimeout(connectWs, 1200);
+  ws.onclose = () => {
+    wsConnected = false;
+    updateEmptyState();
+    setTimeout(connectWs, 1200);
+  };
 }
 connectWs();
 
-// Native WindowServer Dragging on Top Bar & Pill Background
 topBar.addEventListener('mousedown', (e) => {
   if (e.target.closest('button')) return;
   if (e.detail === 2) { jumpToChrome(); return; }
@@ -645,7 +792,6 @@ btnPin.onclick = (e) => {
   showToast(next ? '📌 已固定悬浮窗' : '已恢复完工自动收起');
 };
 btnJumpTop.onclick = (e) => { e.stopPropagation(); jumpToChrome(); };
-btnJump.onclick = (e) => { e.stopPropagation(); jumpToChrome(); };
 btnExpand.onclick = (e) => { e.stopPropagation(); nativeCmd('toggleExpand'); };
 btnClose.onclick = (e) => { e.stopPropagation(); nativeCmd('close'); };
 
@@ -664,31 +810,31 @@ function mapPt(e) {
   };
 }
 
-// Smooth Watching vs Takeover Interaction Flow:
-// - Watching mode (!aiPaused): drag > 6px moves the floating window natively; double-click jumps straight to Chrome tab; single click still passes through!
-// - Takeover mode (aiPaused): full mouse/drag/text-selection passes to Chrome; top bar always moves window.
+// Codex-grade Watching vs Takeover interaction:
+// - Watching mode (!aiPaused): zero accidental webpage clicks; drag > 6px moves window natively; double-click jumps straight to Chrome!
+// - Takeover mode (aiPaused): full mouse, drag-select, wheel, keyboard & Cmd+V paste passthrough!
 let dragStart = null;
 let didWindowDrag = false;
+let watchHintTimer = null;
 
 stage.addEventListener('mousedown', (e) => {
-  if (e.button !== 0) {
-    const pt = mapPt(e); if (!pt) return;
-    send({ type: 'mouse', event: { type: 'mousePressed', x: pt.x, y: pt.y, button: 'right', clickCount: e.detail || 1 } });
-    return;
-  }
-  if (!state.aiPaused && e.detail === 2) {
-    e.preventDefault();
-    jumpToChrome();
-    return;
-  }
+  if (!state.activeTabId) { nativeCmd('startDrag'); return; }
   if (!state.aiPaused) {
-    dragStart = { x: e.clientX, y: e.clientY, pt: mapPt(e) };
+    if (e.button !== 0) return;
+    if (e.detail === 2) {
+      e.preventDefault();
+      clearTimeout(watchHintTimer);
+      dragStart = null;
+      jumpToChrome();
+      return;
+    }
+    dragStart = { x: e.clientX, y: e.clientY };
     didWindowDrag = false;
     return;
   }
   const pt = mapPt(e); if (!pt) return;
   ime.focus();
-  send({ type: 'mouse', event: { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: e.detail || 1 } });
+  send({ type: 'mouse', event: { type: 'mousePressed', x: pt.x, y: pt.y, button: e.button === 2 ? 'right' : 'left', clickCount: e.detail || 1 } });
 });
 
 window.addEventListener('mousemove', (e) => {
@@ -698,49 +844,57 @@ window.addEventListener('mousemove', (e) => {
   if (dx * dx + dy * dy >= 36) {
     didWindowDrag = true;
     dragStart = null;
+    clearTimeout(watchHintTimer);
     nativeCmd('startDrag');
   }
 });
 
 window.addEventListener('mouseup', (e) => {
-  if (dragStart && !didWindowDrag && !state.aiPaused) {
-    const pt = dragStart.pt;
-    dragStart = null;
-    if (pt && e.detail === 1) {
-      ime.focus();
-      send({ type: 'mouse', event: { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 } });
-      send({ type: 'mouse', event: { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 } });
+  if (!state.aiPaused) {
+    if (dragStart && !didWindowDrag && e.detail === 1) {
+      clearTimeout(watchHintTimer);
+      watchHintTimer = setTimeout(() => {
+        showToast('双击跳转 Chrome · 点「✋ 接管」可直控页面');
+      }, 240);
     }
+    dragStart = null;
+    didWindowDrag = false;
     return;
   }
-  dragStart = null;
-  didWindowDrag = false;
-  if (state.aiPaused) {
-    const pt = mapPt(e); if (!pt) return;
-    send({ type: 'mouse', event: { type: 'mouseReleased', x: pt.x, y: pt.y, button: e.button === 2 ? 'right' : 'left', clickCount: e.detail || 1 } });
-  }
+  const pt = mapPt(e); if (!pt) return;
+  send({ type: 'mouse', event: { type: 'mouseReleased', x: pt.x, y: pt.y, button: e.button === 2 ? 'right' : 'left', clickCount: e.detail || 1 } });
 });
 
 stage.addEventListener('wheel', (e) => {
+  if (!state.activeTabId) return;
   const pt = mapPt(e); if (!pt) return;
   e.preventDefault();
   send({ type: 'wheel', event: { x: pt.x, y: pt.y, deltaX: e.deltaX, deltaY: e.deltaY } });
 }, { passive: false });
 
+ime.addEventListener('paste', (e) => {
+  if (!state.aiPaused) return;
+  const text = e.clipboardData?.getData('text');
+  if (text) {
+    e.preventDefault();
+    send({ type: 'insertText', text });
+  }
+});
 ime.addEventListener('compositionstart', () => { composing = true; });
 ime.addEventListener('compositionend', (e) => {
   composing = false;
   const t = e.data || ime.value; ime.value = '';
-  if (t) send({ type: 'insertText', text: t });
+  if (t && state.aiPaused) send({ type: 'insertText', text: t });
 });
 ime.addEventListener('input', () => {
   if (composing) return;
   const t = ime.value; ime.value = '';
-  if (t) send({ type: 'insertText', text: t });
+  if (t && state.aiPaused) send({ type: 'insertText', text: t });
 });
 ime.addEventListener('keydown', (e) => {
-  if (composing) return;
-  if (['Enter','Backspace','Tab','Escape','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)) {
+  if (composing || !state.aiPaused) return;
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') return; // let paste event handle Cmd+V
+  if (['Enter','Backspace','Tab','Escape','Delete','Home','End','PageUp','PageDown','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)) {
     e.preventDefault();
     send({ type: 'key', key: e.key });
   }

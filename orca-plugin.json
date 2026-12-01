@@ -3,7 +3,7 @@
   "id": "chrome-live-stage",
   "name": "Chrome Live Stage",
   "version": "0.3.0",
-  "description": "在 Orca 侧边小屏或 macOS 全局置顶悬浮小窗实时直播并双向操控真实 Google Chrome，支持 Codex 极简流光模式、主 Chrome MV3 扩展零重启直连、@e 标注、人机接管交还、录制回放与 19 工具跨 Agent MCP 桥接。",
+  "description": "在 Orca 侧边小屏或 macOS 全局置顶可拖拽悬浮小窗实时直播并双向操控真实 Google Chrome，支持 Codex 极简流光多窗、主 Chrome MV3 扩展零重启直连、标签识别标记、人机接管交还与 22 工具跨 Agent MCP 桥接。",
   "author": {
     "name": "zworld",
     "url": "https://github.com/zworld"

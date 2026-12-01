@@ -5,6 +5,8 @@ let bridgePort = DEFAULT_PORT;
 let attachedTabId = null;
 let connected = false;
 let lastStatus = '正在连接 Orca…';
+const orcaGroupByWindow = new Map();
+const groupedByOrcaTabs = new Set();
 
 chrome.storage.local.get(['bridgePort'], (res) => {
   if (typeof res.bridgePort === 'number') bridgePort = res.bridgePort;
@@ -199,25 +201,43 @@ async function handleRequest(msg) {
         return reply(true, { ok: false, unsupported: true });
       }
       if (mode === 'clear') {
-        if (tabIds.length > 0) {
-          await chrome.tabs.ungroup(tabIds).catch(() => {});
+        const toUngroup = tabIds.filter((id) => groupedByOrcaTabs.has(id));
+        for (const id of toUngroup) groupedByOrcaTabs.delete(id);
+        if (toUngroup.length > 0) {
+          await chrome.tabs.ungroup(toUngroup).catch(() => {});
         }
+        if (groupedByOrcaTabs.size === 0) orcaGroupByWindow.clear();
         return reply(true, { ok: true, mode: 'clear' });
       }
       if (tabIds.length > 0) {
-        // Group tabs by window so chrome.tabs.group never throws across windows
         const byWin = new Map();
         for (const id of tabIds) {
           const t = await chrome.tabs.get(id).catch(() => null);
           if (!t || typeof t.windowId !== 'number') continue;
+          const existingOrcaGroup = orcaGroupByWindow.get(t.windowId);
+          // Respect user's own existing Tab Groups: only group ungrouped tabs or tabs already in Orca's group
+          if (typeof t.groupId === 'number' && t.groupId !== -1 && t.groupId !== existingOrcaGroup) continue;
           if (!byWin.has(t.windowId)) byWin.set(t.windowId, []);
           byWin.get(t.windowId).push(id);
         }
-        for (const [, winTabIds] of byWin) {
-          const groupId = await chrome.tabs.group({ tabIds: winTabIds }).catch(() => null);
+        for (const [winId, winTabIds] of byWin) {
+          let groupId = orcaGroupByWindow.get(winId);
           if (typeof groupId === 'number') {
+            const stillExists = await chrome.tabGroups.get(groupId).catch(() => null);
+            if (!stillExists) {
+              orcaGroupByWindow.delete(winId);
+              groupId = undefined;
+            }
+          }
+          const resolvedGroupId =
+            typeof groupId === 'number'
+              ? await chrome.tabs.group({ groupId, tabIds: winTabIds }).catch(() => null)
+              : await chrome.tabs.group({ tabIds: winTabIds }).catch(() => null);
+          if (typeof resolvedGroupId === 'number') {
+            orcaGroupByWindow.set(winId, resolvedGroupId);
+            for (const id of winTabIds) groupedByOrcaTabs.add(id);
             await chrome.tabGroups
-              .update(groupId, {
+              .update(resolvedGroupId, {
                 title: mode === 'handoff' ? '✋ Orca 待协助' : '✦ Orca AI',
                 color: mode === 'handoff' ? 'orange' : 'blue'
               })
@@ -226,6 +246,75 @@ async function handleRequest(msg) {
         }
       }
       return reply(true, { ok: true, mode });
+    }
+    if (action === 'setTabMarker') {
+      const mode = String(msg.mode || 'active');
+      const rawIds = Array.isArray(msg.tabIds) ? msg.tabIds : msg.tabId ? [msg.tabId] : [];
+      const tabIds = rawIds.map((x) => Number(x)).filter((n) => Number.isFinite(n));
+      if (!chrome.scripting || !chrome.scripting.executeScript) {
+        return reply(true, { ok: false, unsupported: true });
+      }
+      await Promise.allSettled(
+        tabIds.map((tabId) =>
+          chrome.scripting.executeScript({
+            target: { tabId },
+            args: [mode],
+            func: (MODE) => {
+              const PREFIX_RE = /^(?:✦\s*\[Orca\]\s*|✋\s*\[Orca\]\s*)+/;
+              const FRAME_ID = '__orca_ai_stage_frame__';
+              const w = window;
+              const strip = (s) => String(s || '').replace(PREFIX_RE, '');
+              if (w.__orcaTitleObs) {
+                try { w.__orcaTitleObs.disconnect(); } catch {}
+                w.__orcaTitleObs = null;
+              }
+              if (MODE === 'clear') {
+                const clean = strip(document.title);
+                if (document.title !== clean) document.title = clean;
+                const el = document.getElementById(FRAME_ID);
+                if (el) el.remove();
+                w.__orcaMarkerMode = null;
+                return;
+              }
+              const prefix = MODE === 'handoff' ? '✋ [Orca] ' : '✦ [Orca] ';
+              w.__orcaMarkerMode = MODE;
+              const applyTitle = () => {
+                const cur = document.title || '';
+                const clean = strip(cur);
+                const want = prefix + (clean || location.hostname || 'Tab');
+                if (cur !== want) document.title = want;
+              };
+              applyTitle();
+              const titleNode = document.querySelector('title') || document.head;
+              if (titleNode && typeof MutationObserver !== 'undefined') {
+                const obs = new MutationObserver(() => {
+                  if (w.__orcaMarkerMode) applyTitle();
+                });
+                obs.observe(titleNode, { subtree: true, childList: true, characterData: true });
+                w.__orcaTitleObs = obs;
+              }
+              let frame = document.getElementById(FRAME_ID);
+              if (!frame && document.documentElement) {
+                frame = document.createElement('div');
+                frame.id = FRAME_ID;
+                frame.style.position = 'fixed';
+                frame.style.inset = '0';
+                frame.style.pointerEvents = 'none';
+                frame.style.zIndex = '2147483647';
+                frame.style.transition = 'box-shadow 0.25s ease';
+                document.documentElement.appendChild(frame);
+              }
+              if (frame) {
+                frame.style.boxShadow =
+                  MODE === 'handoff'
+                    ? 'inset 0 0 0 3px rgba(245, 158, 11, 0.92), inset 0 0 22px rgba(245, 158, 11, 0.32)'
+                    : 'inset 0 0 0 3px rgba(59, 130, 246, 0.88), inset 0 0 22px rgba(56, 189, 248, 0.28)';
+              }
+            }
+          })
+        )
+      );
+      return reply(true, { ok: true, mode, count: tabIds.length });
     }
     if (action === 'detachTab') {
       if (attachedTabId !== null) {

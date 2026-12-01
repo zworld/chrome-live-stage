@@ -27,6 +27,7 @@ export interface CdpClientCallbacks {
   onConsole: (entry: ConsoleLogEntry) => void
   onNetworkError: (entry: NetworkErrorEntry) => void
   onNavigation: (url: string, title: string) => void
+  onPageLoaded?: () => void
   onDisconnected: (reason: string) => void
   onLog: (msg: string) => void
 }
@@ -197,6 +198,68 @@ export async function launchDebugChrome(options: {
 
 export function stripOrcaTitlePrefix(title: string): string {
   return title.replace(/^(?:✦\s*\[Orca\]\s*|✋\s*\[Orca\]\s*)+/, '')
+}
+
+export function buildTabMarkerExpression(mode: 'active' | 'handoff' | 'clear'): string {
+  return `(() => {
+    const MODE = ${JSON.stringify(mode)};
+    const PREFIX_RE = /^(?:✦\\s*\\[Orca\\]\\s*|✋\\s*\\[Orca\\]\\s*)+/;
+    const FRAME_ID = '__orca_ai_stage_frame__';
+    const w = window;
+    const strip = (s) => String(s || '').replace(PREFIX_RE, '');
+
+    if (w.__orcaTitleObs) {
+      try { w.__orcaTitleObs.disconnect(); } catch {}
+      w.__orcaTitleObs = null;
+    }
+
+    if (MODE === 'clear') {
+      const clean = strip(document.title);
+      if (document.title !== clean) document.title = clean;
+      const el = document.getElementById(FRAME_ID);
+      if (el) el.remove();
+      w.__orcaMarkerMode = null;
+      return true;
+    }
+
+    const prefix = MODE === 'handoff' ? '✋ [Orca] ' : '✦ [Orca] ';
+    w.__orcaMarkerMode = MODE;
+    const applyTitle = () => {
+      const cur = document.title || '';
+      const clean = strip(cur);
+      const want = prefix + (clean || location.hostname || 'Tab');
+      if (cur !== want) document.title = want;
+    };
+    applyTitle();
+
+    const titleNode = document.querySelector('title') || document.head;
+    if (titleNode && typeof MutationObserver !== 'undefined') {
+      const obs = new MutationObserver(() => {
+        if (w.__orcaMarkerMode) applyTitle();
+      });
+      obs.observe(titleNode, { subtree: true, childList: true, characterData: true });
+      w.__orcaTitleObs = obs;
+    }
+
+    let frame = document.getElementById(FRAME_ID);
+    if (!frame && document.documentElement) {
+      frame = document.createElement('div');
+      frame.id = FRAME_ID;
+      frame.style.position = 'fixed';
+      frame.style.inset = '0';
+      frame.style.pointerEvents = 'none';
+      frame.style.zIndex = '2147483647';
+      frame.style.transition = 'box-shadow 0.25s ease';
+      document.documentElement.appendChild(frame);
+    }
+    if (frame) {
+      frame.style.boxShadow =
+        MODE === 'handoff'
+          ? 'inset 0 0 0 3px rgba(245, 158, 11, 0.92), inset 0 0 22px rgba(245, 158, 11, 0.32)'
+          : 'inset 0 0 0 3px rgba(59, 130, 246, 0.88), inset 0 0 22px rgba(56, 189, 248, 0.28)';
+    }
+    return true;
+  })()`
 }
 
 export class CdpPageClient {
@@ -444,26 +507,10 @@ export class CdpPageClient {
     return this.lastViewport
   }
 
-  async startScreencast(preset: StreamPreset): Promise<void> {
-    this.preset = preset
-    if (!this.isAttached) return
-    const cfg = STREAM_PRESETS[preset]
-    try {
-      await this.send('Page.stopScreencast')
-    } catch {
-      // ignore if not started
-    }
-    await this.send('Page.startScreencast', {
-      format: 'jpeg',
-      quality: cfg.quality,
-      maxWidth: cfg.maxWidth,
-      maxHeight: cfg.maxHeight,
-      everyNthFrame: 1
-    })
-    this.streaming = true
-
-    // Capture one immediate bootstrap frame if the tab is static and Chrome hasn't repainted yet
+  scheduleBootstrapFrame(delayMs = 140): void {
     const tabAtStart = this.activeTabId
+    if (!tabAtStart) return
+    const cfg = STREAM_PRESETS[this.preset]
     const sentAtStart = this.lastFrameAt
     setTimeout(() => {
       if (!this.streaming || !this.isAttached || this.activeTabId !== tabAtStart) return
@@ -484,6 +531,7 @@ export class CdpPageClient {
           const now = Date.now()
           this.lastFrameAt = now
           this.callbacks.onFrame({
+            tabId: tabAtStart,
             data: finalData,
             width: this.lastViewport.width,
             height: this.lastViewport.height,
@@ -492,7 +540,28 @@ export class CdpPageClient {
           })
         })
         .catch(() => {})
-    }, 140)
+    }, delayMs)
+  }
+
+  async startScreencast(preset: StreamPreset): Promise<void> {
+    this.preset = preset
+    if (!this.isAttached) return
+    const cfg = STREAM_PRESETS[preset]
+    try {
+      await this.send('Page.stopScreencast')
+    } catch {
+      // ignore if not started
+    }
+    this.lastFrameAt = 0
+    await this.send('Page.startScreencast', {
+      format: 'jpeg',
+      quality: cfg.quality,
+      maxWidth: cfg.maxWidth,
+      maxHeight: cfg.maxHeight,
+      everyNthFrame: 1
+    })
+    this.streaming = true
+    this.scheduleBootstrapFrame(140)
   }
 
   async stopScreencast(): Promise<void> {
@@ -569,66 +638,61 @@ export class CdpPageClient {
 
   async setTabVisualMarker(mode: 'active' | 'handoff' | 'clear'): Promise<void> {
     if (!this.isAttached) return
-    const expr = `(() => {
-      const MODE = ${JSON.stringify(mode)};
-      const PREFIX_RE = /^(?:✦\\s*\\[Orca\\]\\s*|✋\\s*\\[Orca\\]\\s*)+/;
-      const FRAME_ID = '__orca_ai_stage_frame__';
-      const w = window;
-      const strip = (s) => String(s || '').replace(PREFIX_RE, '');
+    await this.evalJs(buildTabMarkerExpression(mode)).catch(() => {})
+  }
 
-      if (w.__orcaTitleObs) {
-        try { w.__orcaTitleObs.disconnect(); } catch {}
-        w.__orcaTitleObs = null;
+  async setTabVisualMarkerOnTab(tab: ChromeTabInfo, mode: 'active' | 'handoff' | 'clear'): Promise<void> {
+    if (tab.id === this.activeTabId && this.isAttached) {
+      await this.setTabVisualMarker(mode)
+      return
+    }
+    if (this.isUsingExtension && this.extBridge) {
+      await this.extBridge
+        .sendCdp(tab.id, 'Runtime.evaluate', {
+          expression: buildTabMarkerExpression(mode),
+          returnByValue: true
+        })
+        .catch(() => {})
+      return
+    }
+    if (!tab.webSocketDebuggerUrl) return
+    await new Promise<void>((resolve) => {
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        resolve()
       }
-
-      if (MODE === 'clear') {
-        const clean = strip(document.title);
-        if (document.title !== clean) document.title = clean;
-        const el = document.getElementById(FRAME_ID);
-        if (el) el.remove();
-        w.__orcaMarkerMode = null;
-        return true;
+      const timer = setTimeout(done, 2000)
+      try {
+        const ws = new WebSocket(tab.webSocketDebuggerUrl!)
+        ws.addEventListener('open', () => {
+          ws.send(
+            JSON.stringify({
+              id: 1,
+              method: 'Runtime.evaluate',
+              params: { expression: buildTabMarkerExpression(mode), returnByValue: true }
+            })
+          )
+        })
+        ws.addEventListener('message', () => {
+          clearTimeout(timer)
+          try {
+            ws.close()
+          } catch {
+            // ignore
+          }
+          done()
+        })
+        ws.addEventListener('error', () => {
+          clearTimeout(timer)
+          done()
+        })
+      } catch {
+        clearTimeout(timer)
+        done()
       }
-
-      const prefix = MODE === 'handoff' ? '✋ [Orca] ' : '✦ [Orca] ';
-      w.__orcaMarkerMode = MODE;
-      const applyTitle = () => {
-        const cur = document.title || '';
-        const clean = strip(cur);
-        const want = prefix + (clean || location.hostname || 'Tab');
-        if (cur !== want) document.title = want;
-      };
-      applyTitle();
-
-      const titleNode = document.querySelector('title') || document.head;
-      if (titleNode && typeof MutationObserver !== 'undefined') {
-        const obs = new MutationObserver(() => {
-          if (w.__orcaMarkerMode) applyTitle();
-        });
-        obs.observe(titleNode, { subtree: true, childList: true, characterData: true });
-        w.__orcaTitleObs = obs;
-      }
-
-      let frame = document.getElementById(FRAME_ID);
-      if (!frame && document.documentElement) {
-        frame = document.createElement('div');
-        frame.id = FRAME_ID;
-        frame.style.position = 'fixed';
-        frame.style.inset = '0';
-        frame.style.pointerEvents = 'none';
-        frame.style.zIndex = '2147483647';
-        frame.style.transition = 'box-shadow 0.25s ease';
-        document.documentElement.appendChild(frame);
-      }
-      if (frame) {
-        frame.style.boxShadow =
-          MODE === 'handoff'
-            ? 'inset 0 0 0 3px rgba(245, 158, 11, 0.92), inset 0 0 22px rgba(245, 158, 11, 0.32)'
-            : 'inset 0 0 0 3px rgba(59, 130, 246, 0.88), inset 0 0 22px rgba(56, 189, 248, 0.28)';
-      }
-      return true;
-    })()`
-    await this.evalJs(expr).catch(() => {})
+    })
   }
 
   async dispatchMouse(input: {
@@ -786,6 +850,7 @@ export class CdpPageClient {
       };
     })()`)
 
+    snapshot.title = stripOrcaTitlePrefix(snapshot.title || '')
     this.lastSnapshotRefs.clear()
     for (const el of snapshot.elements || []) {
       this.lastSnapshotRefs.set(el.ref, el)
@@ -945,7 +1010,14 @@ export class CdpPageClient {
       const width = Math.round(meta.deviceWidth || this.lastViewport.width)
       const height = Math.round(meta.deviceHeight || this.lastViewport.height)
       if (width > 0 && height > 0) this.lastViewport = { width, height }
-      this.callbacks.onFrame({ data, width, height, fps, timestamp: now })
+      this.callbacks.onFrame({
+        ...(this.activeTabId ? { tabId: this.activeTabId } : {}),
+        data,
+        width,
+        height,
+        fps,
+        timestamp: now
+      })
       return
     }
 
@@ -953,7 +1025,14 @@ export class CdpPageClient {
       const frame = p.frame as { parentId?: string; url?: string } | undefined
       if (frame && !frame.parentId && frame.url) {
         this.callbacks.onNavigation(frame.url, '')
+        this.scheduleBootstrapFrame(240)
       }
+      return
+    }
+
+    if (method === 'Page.domContentEventFired' || method === 'Page.loadEventFired') {
+      this.callbacks.onPageLoaded?.()
+      this.scheduleBootstrapFrame(120)
       return
     }
 

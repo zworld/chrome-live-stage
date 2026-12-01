@@ -141,6 +141,16 @@ export class ChromeExtensionBridge {
     await this.request({ action: 'setTabGroup', tabIds, mode }, 4000).catch(() => {})
   }
 
+  async setTabMarkers(tabIds: string[], mode: 'active' | 'handoff' | 'clear'): Promise<boolean> {
+    if (!this.connected || tabIds.length === 0) return false
+    try {
+      const res = (await this.request({ action: 'setTabMarker', tabIds, mode }, 4000)) as { ok?: boolean }
+      return Boolean(res?.ok)
+    } catch {
+      return false
+    }
+  }
+
   async detachTab(): Promise<void> {
     if (!this.connected) return
     await this.request({ action: 'detachTab' }).catch(() => {})

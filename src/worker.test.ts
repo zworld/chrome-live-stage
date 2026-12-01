@@ -200,9 +200,11 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.ok(html.includes('toggleExpand'))
     assert.ok(html.includes('requestAnimationFrame'))
     assert.ok(html.includes('btnPin'))
+    assert.ok(html.includes('layoutStageBox'))
+    assert.ok(html.includes('__onPipResize'))
   })
 
-  test('LocalMcpBridge exposes 21 tools, multi-tab tabId, chrome_focus_tab, chrome_finish_session, /pip-ui and WS upgrade', async () => {
+  test('LocalMcpBridge exposes 22 tools, HEAD /health & /pip-ui, chrome_close_tab, and WS upgrade', async () => {
     const wsUpgrades: string[] = []
     const bridge = new LocalMcpBridge({
       listTools: () => worker.MCP_TOOLS,
@@ -228,12 +230,13 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     const list = await bridge.handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
     const tools = (list.result as { tools: { name: string; inputSchema?: { properties?: Record<string, unknown> } }[] })
       .tools
-    assert.equal(tools.length, 21)
+    assert.equal(tools.length, 22)
     assert.ok(tools.some((t) => t.name === 'chrome_request_human'))
     assert.ok(tools.some((t) => t.name === 'chrome_set_viewport'))
     assert.ok(tools.some((t) => t.name === 'chrome_screenshot'))
     assert.ok(tools.some((t) => t.name === 'chrome_open_pip'))
     assert.ok(tools.some((t) => t.name === 'chrome_focus_tab'))
+    assert.ok(tools.some((t) => t.name === 'chrome_close_tab'))
     assert.ok(tools.some((t) => t.name === 'chrome_finish_session'))
     const navTool = tools.find((t) => t.name === 'chrome_navigate')
     assert.ok(Boolean(navTool?.inputSchema?.properties?.tabId))
@@ -255,6 +258,11 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
       assert.equal(pipRes.status, 200)
       const pipBody = await pipRes.text()
       assert.ok(pipBody.includes('Chrome Live Stage'))
+
+      const headPip = await fetch(`http://127.0.0.1:${testPort}/pip-ui`, { method: 'HEAD' })
+      assert.equal(headPip.status, 200)
+      const headHealth = await fetch(`http://127.0.0.1:${testPort}/health`, { method: 'HEAD' })
+      assert.equal(headHealth.status, 200)
 
       const key = crypto.randomBytes(16).toString('base64')
       const upgradeStatus = await new Promise<string>((resolve, reject) => {

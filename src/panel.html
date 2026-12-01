@@ -124,7 +124,7 @@
     .codex-mini-in {
       border-radius: 7.4px;
       overflow: hidden;
-      background: #0f131c;
+      background: var(--orca-card, #17191f);
       display: flex;
       flex-direction: column;
     }
@@ -132,12 +132,12 @@
       position: relative;
       width: 100%;
       aspect-ratio: 16 / 10;
-      background: linear-gradient(145deg, #111827, #0b0f17);
+      background: var(--orca-muted, #1f2430);
       display: flex;
       align-items: center;
       justify-content: center;
       overflow: hidden;
-      color: #64748b;
+      color: var(--orca-muted-foreground, #64748b);
       font-size: 9.5px;
       font-weight: 600;
     }
@@ -193,8 +193,9 @@
       padding: 4px 6px;
       font-size: 9.5px;
       font-weight: 600;
-      color: #e2e8f0;
-      background: rgba(15, 20, 30, 0.96);
+      color: var(--orca-foreground, #e2e8f0);
+      background: var(--orca-card, #17191f);
+      border-top: 1px solid var(--orca-border, rgba(148, 163, 184, 0.14));
     }
     .codex-mini-dot {
       width: 5.5px;
@@ -498,7 +499,7 @@
       font-weight: 600;
     }
     .handoff-bar.show { display: flex; }
-    .handoff-text { flex: 1; line-height: 1.35; }
+    .handoff-text { flex: 1; line-height: 1.35; user-select: text; -webkit-user-select: text; }
 
     .stage-caption {
       display: none;
@@ -682,18 +683,47 @@
       flex-shrink: 0;
     }
     .drawer.collapsed { height: 30px; }
+    .drawer-head {
+      display: flex;
+      align-items: center;
+      height: 30px;
+      border-bottom: 1px solid var(--orca-border, #2a2d36);
+      flex-shrink: 0;
+      padding: 0 5px;
+      gap: 4px;
+    }
     .drawer-tabs {
       display: flex;
       align-items: center;
       gap: 2px;
-      padding: 0 5px;
+      flex: 1;
+      min-width: 0;
       height: 30px;
-      border-bottom: 1px solid var(--orca-border, #2a2d36);
-      flex-shrink: 0;
       overflow-x: auto;
       scrollbar-width: none;
     }
     .drawer-tabs::-webkit-scrollbar { display: none; }
+    .drawer-actions {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      flex-shrink: 0;
+    }
+    button:focus-visible, select:focus-visible, input:focus-visible {
+      outline: 2px solid var(--orca-primary, #3b82f6);
+      outline-offset: 1px;
+    }
+    .select-sm { padding-right: 18px !important; }
+    @media (max-width: 360px) {
+      .btn-lbl { display: none; }
+      .codex-top { gap: 4px; padding: 5px 6px; }
+      .header-stack { padding: 5px 5px; }
+      .row { gap: 2px; }
+      .btn { padding: 0 5px; font-size: 10.5px; }
+      .btn.icon { width: 22px; padding: 0; }
+      .status-pill { padding: 0 5px; font-size: 10px; }
+      .cp-text { max-width: 145px; }
+    }
     .dtab {
       display: inline-flex;
       align-items: center;
@@ -794,10 +824,10 @@
         <span id="codexStatusText">未连接</span>
       </div>
       <span id="codexTitle" class="codex-title" title="点击或双击跳转到真实 Chrome 中正在操作的标签页">Chrome Live Stage</span>
-      <button id="btnCodexWall" class="btn" title="切换 Codex 多标签小窗平铺墙" style="display:none">⊞ 0</button>
-      <button id="btnCodexJump" class="btn" title="跳转到真实 Chrome 中正在操作的标签页" disabled>↗ 跳转</button>
-      <button id="btnCodexPip" class="btn" title="弹出 macOS 全局置顶悬浮小窗（真画中画）">🪟 悬浮</button>
-      <button id="btnToPro" class="btn" title="展开专业开发者模式">🛠 专业</button>
+      <button id="btnCodexWall" class="btn" aria-label="切换多标签小窗视图" title="切换 Codex 多标签小窗平铺墙" style="display:none">⊞ 0</button>
+      <button id="btnCodexJump" class="btn" aria-label="跳转到真实 Chrome 标签页" title="跳转到真实 Chrome 中正在操作的标签页" disabled>↗<span class="btn-lbl"> 跳转</span></button>
+      <button id="btnCodexPip" class="btn" aria-label="开关 macOS 悬浮小窗" title="弹出 macOS 全局置顶悬浮小窗（真画中画）">🪟<span class="btn-lbl" id="codexPipLbl"> 悬浮</span></button>
+      <button id="btnToPro" class="btn" aria-label="切换到专业开发者模式" title="展开专业开发者模式">🛠<span class="btn-lbl"> 专业</span></button>
     </div>
 
     <!-- Codex Multi-Tab Mini-Window Rail -->
@@ -811,13 +841,13 @@
           <span id="statusText">未连接</span>
         </div>
         <div class="spacer"></div>
-        <button id="btnTakeover" class="btn takeover-off" title="快捷键 Cmd+Alt+P：暂停/恢复 AI">🤖 AI可控</button>
-        <button id="btnOverlay" class="btn" title="叠加 @e1/@e2 交互标注" disabled>@e</button>
-        <button id="btnPip" class="btn icon" title="弹出/关闭 macOS 全局置顶悬浮小窗">🪟</button>
-        <button id="btnGrid" class="btn icon" title="多标签页网格视图" disabled>⊞</button>
-        <button id="btnRecord" class="btn icon" title="录制操作流程" disabled>⏺</button>
-        <button id="btnPrivacy" class="btn icon" title="隐私模糊遮罩">🔒</button>
-        <button id="btnToCodex" class="btn" title="切到 Codex 极简流光模式">✨ 极简</button>
+        <button id="btnTakeover" class="btn takeover-off" aria-label="切换人工接管" title="快捷键 Cmd+Alt+P：暂停/恢复 AI">🤖<span class="btn-lbl"> AI可控</span></button>
+        <button id="btnOverlay" class="btn" aria-label="开关元素标注" title="叠加 @e1/@e2 交互标注" disabled>@e</button>
+        <button id="btnPip" class="btn icon" aria-label="开关悬浮小窗" title="弹出/关闭 macOS 全局置顶悬浮小窗">🪟</button>
+        <button id="btnGrid" class="btn icon" aria-label="打开多标签网格视图" title="多标签页网格视图" disabled>⊞</button>
+        <button id="btnRecord" class="btn icon" aria-label="开始或停止录制" title="录制操作流程" disabled>⏺</button>
+        <button id="btnPrivacy" class="btn icon" aria-label="开关隐私模糊遮罩" title="隐私模糊遮罩">🔒</button>
+        <button id="btnToCodex" class="btn" aria-label="切换到极简模式" title="切到 Codex 极简流光模式">✨<span class="btn-lbl"> 极简</span></button>
       </div>
 
       <div class="row">
@@ -917,7 +947,7 @@
       <div id="emptyState" class="empty-state">
         <div class="empty-title">Chrome Live Stage · 真实浏览器小屏</div>
         <div class="empty-desc">
-          支持 <strong>Codex 同款极简流光与多 Tab 小窗墙</strong>、<strong>macOS 全局置顶可拖拽悬浮窗</strong>、<strong>主 Chrome 扩展零重启直连</strong> 与 <strong>20 工具跨 Agent MCP</strong>。
+          支持 <strong>Codex 同款极简流光与多 Tab 小窗墙</strong>、<strong>macOS 全局置顶可拖拽悬浮窗</strong>、<strong>主 Chrome 扩展零重启直连</strong> 与 <strong>22 工具跨 Agent MCP</strong>。
         </div>
         <div id="errorBanner" class="error-banner"></div>
         <div class="empty-actions">
@@ -932,16 +962,19 @@
     </div>
 
     <div id="drawer" class="drawer pro-only">
-      <div class="drawer-tabs">
-        <button class="dtab active" data-tab="actions">动作</button>
-        <button class="dtab" data-tab="console">Console <span id="consoleBadge" class="badge">0</span></button>
-        <button class="dtab" data-tab="network">Network <span id="networkBadge" class="badge">0</span></button>
-        <button class="dtab" data-tab="record">录制 <span id="recordBadge" class="badge info">0</span></button>
-        <button class="dtab" data-tab="mcp">MCP / 扩展</button>
-        <div class="spacer"></div>
-        <button id="btnCopyBug" class="btn" style="height:20px;padding:0 5px;font-size:10px;">📋 排障包</button>
-        <button id="btnClear" class="btn" style="height:20px;padding:0 5px;font-size:10px;">清空</button>
-        <button id="btnCollapse" class="btn icon" style="height:20px;width:20px;" title="折叠/展开">▾</button>
+      <div class="drawer-head">
+        <div class="drawer-tabs">
+          <button class="dtab active" data-tab="actions">动作</button>
+          <button class="dtab" data-tab="console">Console <span id="consoleBadge" class="badge">0</span></button>
+          <button class="dtab" data-tab="network">Network <span id="networkBadge" class="badge">0</span></button>
+          <button class="dtab" data-tab="record">录制 <span id="recordBadge" class="badge info">0</span></button>
+          <button class="dtab" data-tab="mcp">MCP / 扩展</button>
+        </div>
+        <div class="drawer-actions">
+          <button id="btnCopyBug" class="btn" aria-label="复制排障诊断包" title="一键复制 AI 排障诊断包" style="height:20px;padding:0 5px;font-size:10px;">📋<span class="btn-lbl"> 排障包</span></button>
+          <button id="btnClear" class="btn" aria-label="清空日志" title="清空当前日志" style="height:20px;padding:0 5px;font-size:10px;">清空</button>
+          <button id="btnCollapse" class="btn icon" aria-label="折叠或展开抽屉" style="height:20px;width:20px;" title="折叠/展开">▾</button>
+        </div>
       </div>
       <div id="drawerBody" class="drawer-body"></div>
     </div>

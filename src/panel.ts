@@ -27,6 +27,7 @@ const codexTitle = $<HTMLSpanElement>('codexTitle')
 const btnCodexWall = $<HTMLButtonElement>('btnCodexWall')
 const btnCodexJump = $<HTMLButtonElement>('btnCodexJump')
 const btnCodexPip = $<HTMLButtonElement>('btnCodexPip')
+const codexPipLbl = $<HTMLSpanElement>('codexPipLbl')
 const btnToPro = $<HTMLButtonElement>('btnToPro')
 const btnToCodex = $<HTMLButtonElement>('btnToCodex')
 const codexTabRail = $<HTMLDivElement>('codexTabRail')
@@ -117,11 +118,12 @@ let inspectMode = false
 let privacyBlur = false
 let gridOpen = false
 let codexWallOpen = false
-let skipNextMouseUp = false
 let renderedRailKey = ''
 let renderedWallKey = ''
 let pendingFrame: FramePayload | null = null
 let frameRafId: number | null = null
+let lastRenderedTabId: string | null = null
+let watchHintTimer: ReturnType<typeof setTimeout> | null = null
 let lastInspect: InspectResult | null = null
 let cursorHideTimer: ReturnType<typeof setTimeout> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
@@ -194,7 +196,7 @@ function renderState(s: StageState): void {
   btnCodexPip.disabled = !s.pipSupported
   btnPip.classList.toggle('active', s.pipOpen)
   btnCodexPip.classList.toggle('active', s.pipOpen)
-  btnCodexPip.textContent = s.pipOpen ? '🪟 收回' : '🪟 悬浮'
+  codexPipLbl.textContent = s.pipOpen ? ' 收回' : ' 悬浮'
 
   presetSelect.value = s.streamPreset
   deviceSelect.value = s.devicePreset
@@ -216,46 +218,53 @@ function renderState(s: StageState): void {
     handoffBar.classList.remove('show')
   }
 
+  const narrow = window.innerWidth <= 360
   // Update both Pro button & Codex floating pill
   if (s.humanRequestReason) {
     btnTakeover.className = 'btn takeover-on'
-    btnTakeover.textContent = '✋ 协助中'
+    btnTakeover.innerHTML = '✋<span class="btn-lbl"> 协助中</span>'
     stageWrap.classList.add('paused')
     stageWrap.classList.remove('ai-busy')
     cpDot.className = 'cp-dot paused'
-    cpText.textContent = '人工协助中 · 完成后点击交还'
-    cpBtnTakeover.className = 'cp-btn resume'
-    cpBtnTakeover.textContent = '✅ 交还 AI'
+    cpText.textContent = '人工协助中 · 完成后点击上方交还'
+    cpBtnTakeover.style.display = 'none'
   } else if (s.aiPaused) {
     btnTakeover.className = 'btn takeover-on'
-    btnTakeover.textContent = '✋ 接管中'
+    btnTakeover.innerHTML = '✋<span class="btn-lbl"> 接管中</span>'
     stageWrap.classList.add('paused')
     stageWrap.classList.remove('ai-busy')
     cpDot.className = 'cp-dot paused'
-    cpText.textContent = '人工接管中 · 可直接操作'
+    cpText.textContent = '人工接管 · 可点击输入'
+    cpBtnTakeover.style.display = 'inline-flex'
     cpBtnTakeover.className = 'cp-btn'
     cpBtnTakeover.textContent = '▶ 恢复 AI'
   } else if (s.aiBusy) {
     btnTakeover.className = 'btn takeover-off'
-    btnTakeover.textContent = '🤖 操作中'
+    btnTakeover.innerHTML = '🤖<span class="btn-lbl"> 操作中</span>'
     stageWrap.classList.remove('paused')
     stageWrap.classList.add('ai-busy')
     cpDot.className = 'cp-dot busy'
     cpText.textContent = s.aiStatusText
+    cpBtnTakeover.style.display = 'inline-flex'
     cpBtnTakeover.className = 'cp-btn'
     cpBtnTakeover.textContent = '✋ 接管'
   } else {
     btnTakeover.className = 'btn takeover-off'
-    btnTakeover.textContent = '🤖 AI可控'
+    btnTakeover.innerHTML = '🤖<span class="btn-lbl"> AI可控</span>'
     stageWrap.classList.remove('paused', 'ai-busy')
     cpDot.className = 'cp-dot'
     if (typeof s.autoCloseCountdownSec === 'number') {
-      cpText.textContent = `AI 已完成 · ${s.autoCloseCountdownSec}s 后收起小窗`
+      cpText.textContent = narrow
+        ? `${s.autoCloseCountdownSec}s 后收起`
+        : `AI 已完成 · ${s.autoCloseCountdownSec}s 后收起`
     } else {
       cpText.textContent = s.connected
-        ? '双击跳 Chrome · 点击可直控'
+        ? narrow
+          ? '双击跳 Chrome'
+          : '双击跳 Chrome · 点接管直控'
         : '未连接 Chrome'
     }
+    cpBtnTakeover.style.display = 'inline-flex'
     cpBtnTakeover.className = 'cp-btn'
     cpBtnTakeover.textContent = '✋ 接管'
   }
@@ -268,11 +277,25 @@ function renderState(s: StageState): void {
   const hasActiveStage = Boolean(s.connected && s.activeTabId && (s.operatedTabIds.includes(s.activeTabId) || s.uiMode === 'pro'))
   if (s.connected) {
     emptyState.classList.add('hidden')
+    if (!hasActiveStage) {
+      viewportImg.removeAttribute('src')
+      lastRenderedTabId = null
+    } else if (lastRenderedTabId !== s.activeTabId) {
+      const cached = s.activeTabId ? tabThumbs.get(s.activeTabId) : undefined
+      if (cached) {
+        viewportImg.src = `data:image/jpeg;base64,${cached}`
+        lastRenderedTabId = s.activeTabId
+      } else {
+        viewportImg.removeAttribute('src')
+        lastRenderedTabId = null
+      }
+    }
     const hasFrame = hasActiveStage && Boolean(viewportImg.getAttribute('src'))
     frameRing.classList.toggle('visible', hasFrame)
     codexIdleCard.classList.toggle('show', !hasActiveStage)
     stageCaption.classList.toggle('visible', hasActiveStage)
-    codexPill.classList.toggle('visible', hasActiveStage)
+    // Avoid duplicating CTA buttons when top handoff banner is visible
+    codexPill.classList.toggle('visible', hasActiveStage && !s.humanRequestReason)
     const devLabel =
       s.devicePreset === 'mobile'
         ? '📱 手机'
@@ -282,8 +305,10 @@ function renderState(s: StageState): void {
             ? '💻 桌面'
             : '自适应'
     const fpsPart = s.fps > 0 ? ` · ${s.fps}fps` : ''
-    stageCaption.textContent = `${s.viewportWidth}×${s.viewportHeight}${fpsPart} · ${devLabel} · 点击/滚轮/中文输入直控 Chrome`
+    stageCaption.textContent = `${s.viewportWidth}×${s.viewportHeight}${fpsPart} · ${devLabel} · 双击跳 Chrome / 接管直控`
   } else {
+    viewportImg.removeAttribute('src')
+    lastRenderedTabId = null
     emptyState.classList.remove('hidden')
     codexIdleCard.classList.remove('show')
     frameRing.classList.remove('visible')
@@ -341,14 +366,14 @@ function patchCodexCards(container: HTMLElement, list: ChromeTabInfo[], keyRef: 
         } catch {
           // keep raw
         }
-        const label = (t.title && t.title !== t.url ? t.title : host).slice(0, 24)
+        const label = t.title && t.title !== t.url ? t.title : host
         return (
           `<div class="codex-mini-card" data-codex-tab="${escapeHtml(t.id)}" title="单击切换小屏 · 双击跳转到 Chrome：${escapeHtml(t.title || t.url)}">` +
           `<div class="codex-mini-in">` +
-          `<div class="codex-mini-thumb"><span class="codex-mini-ph">${escapeHtml(host.slice(0, 20) || 'Tab')}</span><img style="display:none" decoding="async" alt="" />` +
+          `<div class="codex-mini-thumb"><span class="codex-mini-ph">${escapeHtml(host || 'Tab')}</span><img style="display:none" decoding="async" alt="" />` +
           `<div class="codex-mini-actions">` +
-          `<button class="codex-mini-jump" data-codex-jump="${escapeHtml(t.id)}" title="跳转到 Chrome 中的此标签页">↗</button>` +
-          `<button class="codex-mini-jump codex-mini-close" data-codex-close="${escapeHtml(t.id)}" title="关闭此小窗（不关闭 Chrome 标签页）">×</button>` +
+          `<button class="codex-mini-jump" data-codex-jump="${escapeHtml(t.id)}" aria-label="跳转到此标签页" title="跳转到 Chrome 中的此标签页">↗</button>` +
+          `<button class="codex-mini-jump codex-mini-close" data-codex-close="${escapeHtml(t.id)}" aria-label="关闭此小窗" title="关闭此小窗（不关闭 Chrome 标签页）">×</button>` +
           `</div></div>` +
           `<div class="codex-mini-meta"><span class="codex-mini-dot"></span><span class="codex-mini-title">${escapeHtml(label)}</span></div>` +
           `</div>` +
@@ -360,32 +385,45 @@ function patchCodexCards(container: HTMLElement, list: ChromeTabInfo[], keyRef: 
     container.querySelectorAll<HTMLDivElement>('.codex-mini-card').forEach((card) => {
       const id = card.dataset.codexTab
       if (!id) return
-      card.onclick = async (ev) => {
+      let clickTimer: ReturnType<typeof setTimeout> | null = null
+      card.onclick = (ev) => {
         const target = ev.target as HTMLElement
         const jumpId = target.getAttribute('data-codex-jump')
         if (jumpId) {
           ev.stopPropagation()
-          await handleFocusTab(jumpId)
+          void handleFocusTab(jumpId)
           return
         }
         const closeId = target.getAttribute('data-codex-close')
         if (closeId) {
           ev.stopPropagation()
-          const res = await orca.plugin.request('stage.releaseTab', { tabId: closeId })
-          renderState(res.state)
+          void orca.plugin.request('stage.releaseTab', { tabId: closeId }).then((res) => renderState(res.state))
           return
         }
-        const cached = tabThumbs.get(id)
-        if (cached) {
-          viewportImg.src = `data:image/jpeg;base64,${cached}`
-          frameRing.classList.add('visible')
-        }
-        const res = await orca.plugin.request('stage.attachTab', { tabId: id })
-        codexWallOpen = false
-        renderState(res.state)
+        if (clickTimer) clearTimeout(clickTimer)
+        clickTimer = setTimeout(async () => {
+          clickTimer = null
+          const cached = tabThumbs.get(id)
+          if (cached) {
+            viewportImg.src = `data:image/jpeg;base64,${cached}`
+            lastRenderedTabId = id
+            frameRing.classList.add('visible')
+          } else {
+            viewportImg.removeAttribute('src')
+            lastRenderedTabId = null
+            frameRing.classList.remove('visible')
+          }
+          const res = await orca.plugin.request('stage.attachTab', { tabId: id })
+          codexWallOpen = false
+          renderState(res.state)
+        }, 200)
       }
       card.ondblclick = async (ev) => {
         ev.stopPropagation()
+        if (clickTimer) {
+          clearTimeout(clickTimer)
+          clickTimer = null
+        }
         await handleFocusTab(id)
       }
     })
@@ -407,7 +445,7 @@ function patchCodexCards(container: HTMLElement, list: ChromeTabInfo[], keyRef: 
       } catch {
         // ignore
       }
-      const nextLabel = (t.title && t.title !== t.url ? t.title : host).slice(0, 24)
+      const nextLabel = t.title && t.title !== t.url ? t.title : host
       if (titleEl.textContent !== nextLabel) titleEl.textContent = nextLabel
     }
     const thumb = tabThumbs.get(t.id)
@@ -541,12 +579,17 @@ function renderFrame(frame: FramePayload): void {
     const f = pendingFrame
     pendingFrame = null
     if (!f) return
+    const tid = f.tabId || currentState?.activeTabId || null
+    if (tid) tabThumbs.set(tid, f.data)
+    if (f.tabId && currentState?.activeTabId && f.tabId !== currentState.activeTabId) {
+      renderCodexMultiTabs()
+      return
+    }
     viewportImg.src = `data:image/jpeg;base64,${f.data}`
+    lastRenderedTabId = tid
     frameRing.classList.add('visible')
     codexIdleCard.classList.remove('show')
     emptyState.classList.add('hidden')
-    const tid = f.tabId || currentState?.activeTabId
-    if (tid) tabThumbs.set(tid, f.data)
     if (currentState) {
       currentState.fps = f.fps
       currentState.viewportWidth = f.width
@@ -783,7 +826,7 @@ function renderDrawer(): void {
 
   // MCP + Extension + Inspector tab
   const mcpUrl = currentState?.mcpUrl || 'http://127.0.0.1:19222/mcp'
-  const mcpState = currentState?.mcpListening ? '运行中 · 21 工具' : '未监听'
+  const mcpState = currentState?.mcpListening ? '运行中 · 22 工具' : '未监听'
   const extPath = currentState?.extensionPath || ''
   const extBadge = currentState?.extensionConnected ? '已接入主 Chrome' : '未加载（可免重启直连主 Chrome）'
   const inspectHtml = lastInspect
@@ -879,24 +922,36 @@ function showInspectOverlay(el: InspectResult | null): void {
 }
 
 // Mouse / Wheel / Keyboard passthrough
+// Codex-exact split: Watching mode (!aiPaused) never sends accidental clicks to real Chrome;
+// double-click jumps straight to Chrome, while Takeover mode (aiPaused) forwards full mouse/keyboard/paste.
 viewportBox.addEventListener('mousedown', async (ev) => {
   const pt = mapEventToChromeCoords(ev)
   if (!pt) return
-  imeSink.focus()
   if (inspectMode) {
     ev.preventDefault()
     const res = await orca.plugin.request('stage.inspectAt', pt)
     showInspectOverlay(res.element)
     return
   }
-  // Double-click in watching mode jumps straight to the active real Chrome tab
-  if (ev.button === 0 && ev.detail === 2 && !currentState?.aiPaused) {
-    ev.preventDefault()
-    skipNextMouseUp = true
-    void handleFocusTab()
+  if (!currentState?.aiPaused) {
+    if (ev.button !== 0) return
+    if (ev.detail === 2) {
+      ev.preventDefault()
+      if (watchHintTimer) {
+        clearTimeout(watchHintTimer)
+        watchHintTimer = null
+      }
+      void handleFocusTab()
+    } else if (ev.detail === 1) {
+      if (watchHintTimer) clearTimeout(watchHintTimer)
+      watchHintTimer = setTimeout(() => {
+        watchHintTimer = null
+        showToast('双击跳转 Chrome · 点「✋ 接管」可直控页面')
+      }, 240)
+    }
     return
   }
-  skipNextMouseUp = false
+  imeSink.focus()
   const button = ev.button === 2 ? 'right' : ev.button === 1 ? 'middle' : 'left'
   void orca.plugin.request('stage.mouse', {
     type: 'mousePressed',
@@ -908,11 +963,7 @@ viewportBox.addEventListener('mousedown', async (ev) => {
 })
 
 viewportBox.addEventListener('mouseup', (ev) => {
-  if (inspectMode) return
-  if (skipNextMouseUp) {
-    skipNextMouseUp = false
-    return
-  }
+  if (inspectMode || !currentState?.aiPaused) return
   const pt = mapEventToChromeCoords(ev)
   if (!pt) return
   const button = ev.button === 2 ? 'right' : ev.button === 1 ? 'middle' : 'left'
@@ -955,21 +1006,30 @@ viewportBox.addEventListener(
 
 viewportBox.addEventListener('contextmenu', (ev) => ev.preventDefault())
 
+imeSink.addEventListener('paste', (ev) => {
+  if (!currentState?.aiPaused) return
+  const text = ev.clipboardData?.getData('text')
+  if (text) {
+    ev.preventDefault()
+    void orca.plugin.request('stage.insertText', { text })
+  }
+})
 imeSink.addEventListener('compositionstart', () => { composing = true })
 imeSink.addEventListener('compositionend', (ev) => {
   composing = false
   const text = ev.data || imeSink.value
   imeSink.value = ''
-  if (text) void orca.plugin.request('stage.insertText', { text })
+  if (text && currentState?.aiPaused) void orca.plugin.request('stage.insertText', { text })
 })
 imeSink.addEventListener('input', () => {
   if (composing) return
   const text = imeSink.value
   imeSink.value = ''
-  if (text) void orca.plugin.request('stage.insertText', { text })
+  if (text && currentState?.aiPaused) void orca.plugin.request('stage.insertText', { text })
 })
 imeSink.addEventListener('keydown', (ev) => {
-  if (composing) return
+  if (composing || !currentState?.aiPaused) return
+  if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'v') return // handled by paste event
   const special = new Set([
     'Enter', 'Backspace', 'Tab', 'Escape',
     'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
