@@ -76,8 +76,11 @@ const imeSink = $<HTMLInputElement>('imeSink')
 const codexPill = $<HTMLDivElement>('codexPill')
 const cpDot = $<HTMLSpanElement>('cpDot')
 const cpText = $<HTMLSpanElement>('cpText')
+const cpBtnPin = $<HTMLButtonElement>('cpBtnPin')
 const cpBtnOverlay = $<HTMLButtonElement>('cpBtnOverlay')
 const cpBtnTakeover = $<HTMLButtonElement>('cpBtnTakeover')
+const codexIdleCard = $<HTMLDivElement>('codexIdleCard')
+const btnPeekCurrent = $<HTMLButtonElement>('btnPeekCurrent')
 
 const tabGridWrap = $<HTMLDivElement>('tabGridWrap')
 const tabGridTitle = $<HTMLSpanElement>('tabGridTitle')
@@ -115,6 +118,10 @@ let privacyBlur = false
 let gridOpen = false
 let codexWallOpen = false
 let skipNextMouseUp = false
+let renderedRailKey = ''
+let renderedWallKey = ''
+let pendingFrame: FramePayload | null = null
+let frameRafId: number | null = null
 let lastInspect: InspectResult | null = null
 let cursorHideTimer: ReturnType<typeof setTimeout> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
@@ -242,19 +249,30 @@ function renderState(s: StageState): void {
     btnTakeover.textContent = '🤖 AI可控'
     stageWrap.classList.remove('paused', 'ai-busy')
     cpDot.className = 'cp-dot'
-    cpText.textContent = s.connected
-      ? '双击跳 Chrome · 点击可直控'
-      : '未连接 Chrome'
+    if (typeof s.autoCloseCountdownSec === 'number') {
+      cpText.textContent = `AI 已完成 · ${s.autoCloseCountdownSec}s 后收起小窗`
+    } else {
+      cpText.textContent = s.connected
+        ? '双击跳 Chrome · 点击可直控'
+        : '未连接 Chrome'
+    }
     cpBtnTakeover.className = 'cp-btn'
     cpBtnTakeover.textContent = '✋ 接管'
   }
 
+  const showPin = Boolean(s.connected && s.operatedTabIds.length > 0 && (typeof s.autoCloseCountdownSec === 'number' || s.pipPinned))
+  cpBtnPin.style.display = showPin ? 'inline-flex' : 'none'
+  cpBtnPin.classList.toggle('active', Boolean(s.pipPinned))
+  cpBtnPin.textContent = s.pipPinned ? '📌 已固定' : '📌 固定'
+
+  const hasActiveStage = Boolean(s.connected && s.activeTabId && (s.operatedTabIds.includes(s.activeTabId) || s.uiMode === 'pro'))
   if (s.connected) {
     emptyState.classList.add('hidden')
-    const hasFrame = Boolean(viewportImg.getAttribute('src')) && Boolean(s.activeTabId)
+    const hasFrame = hasActiveStage && Boolean(viewportImg.getAttribute('src'))
     frameRing.classList.toggle('visible', hasFrame)
-    stageCaption.classList.add('visible')
-    codexPill.classList.add('visible')
+    codexIdleCard.classList.toggle('show', !hasActiveStage)
+    stageCaption.classList.toggle('visible', hasActiveStage)
+    codexPill.classList.toggle('visible', hasActiveStage)
     const devLabel =
       s.devicePreset === 'mobile'
         ? '📱 手机'
@@ -267,6 +285,7 @@ function renderState(s: StageState): void {
     stageCaption.textContent = `${s.viewportWidth}×${s.viewportHeight}${fpsPart} · ${devLabel} · 点击/滚轮/中文输入直控 Chrome`
   } else {
     emptyState.classList.remove('hidden')
+    codexIdleCard.classList.remove('show')
     frameRing.classList.remove('visible')
     stageCaption.classList.remove('visible')
     codexPill.classList.remove('visible')
@@ -292,20 +311,117 @@ function renderState(s: StageState): void {
 }
 
 function getOrderedCodexTabs(): ChromeTabInfo[] {
+  // Strictly show ONLY tabs actively operated in this session (never unrelated Chrome tabs!)
   const byId = new Map(tabs.map((t) => [t.id, t]))
   const ordered: ChromeTabInfo[] = []
   const seen = new Set<string>()
-  const add = (id: string | null | undefined) => {
-    if (!id || seen.has(id)) return
+  for (const id of operatedTabIds) {
+    if (!id || seen.has(id)) continue
     const t = byId.get(id)
-    if (!t) return
+    if (!t) continue
     seen.add(id)
     ordered.push(t)
   }
-  add(currentState?.activeTabId)
-  for (const id of operatedTabIds) add(id)
-  for (const t of tabs) add(t.id)
   return ordered
+}
+
+function patchCodexCards(container: HTMLElement, list: ChromeTabInfo[], keyRef: 'rail' | 'wall'): void {
+  const nextKey = list.map((t) => t.id).join(',')
+  const prevKey = keyRef === 'rail' ? renderedRailKey : renderedWallKey
+
+  if (nextKey !== prevKey) {
+    if (keyRef === 'rail') renderedRailKey = nextKey
+    else renderedWallKey = nextKey
+
+    container.innerHTML = list
+      .map((t) => {
+        let host = t.url || ''
+        try {
+          host = new URL(t.url).hostname || host
+        } catch {
+          // keep raw
+        }
+        const label = (t.title && t.title !== t.url ? t.title : host).slice(0, 24)
+        return (
+          `<div class="codex-mini-card" data-codex-tab="${escapeHtml(t.id)}" title="单击切换小屏 · 双击跳转到 Chrome：${escapeHtml(t.title || t.url)}">` +
+          `<div class="codex-mini-in">` +
+          `<div class="codex-mini-thumb"><span class="codex-mini-ph">${escapeHtml(host.slice(0, 20) || 'Tab')}</span><img style="display:none" decoding="async" alt="" />` +
+          `<div class="codex-mini-actions">` +
+          `<button class="codex-mini-jump" data-codex-jump="${escapeHtml(t.id)}" title="跳转到 Chrome 中的此标签页">↗</button>` +
+          `<button class="codex-mini-jump codex-mini-close" data-codex-close="${escapeHtml(t.id)}" title="关闭此小窗（不关闭 Chrome 标签页）">×</button>` +
+          `</div></div>` +
+          `<div class="codex-mini-meta"><span class="codex-mini-dot"></span><span class="codex-mini-title">${escapeHtml(label)}</span></div>` +
+          `</div>` +
+          `</div>`
+        )
+      })
+      .join('')
+
+    container.querySelectorAll<HTMLDivElement>('.codex-mini-card').forEach((card) => {
+      const id = card.dataset.codexTab
+      if (!id) return
+      card.onclick = async (ev) => {
+        const target = ev.target as HTMLElement
+        const jumpId = target.getAttribute('data-codex-jump')
+        if (jumpId) {
+          ev.stopPropagation()
+          await handleFocusTab(jumpId)
+          return
+        }
+        const closeId = target.getAttribute('data-codex-close')
+        if (closeId) {
+          ev.stopPropagation()
+          const res = await orca.plugin.request('stage.releaseTab', { tabId: closeId })
+          renderState(res.state)
+          return
+        }
+        const cached = tabThumbs.get(id)
+        if (cached) {
+          viewportImg.src = `data:image/jpeg;base64,${cached}`
+          frameRing.classList.add('visible')
+        }
+        const res = await orca.plugin.request('stage.attachTab', { tabId: id })
+        codexWallOpen = false
+        renderState(res.state)
+      }
+      card.ondblclick = async (ev) => {
+        ev.stopPropagation()
+        await handleFocusTab(id)
+      }
+    })
+  }
+
+  // Fast in-place patch of active classes, title, and thumbnails (zero DOM rebuild!)
+  for (const t of list) {
+    const card = container.querySelector<HTMLDivElement>(`[data-codex-tab="${CSS.escape(t.id)}"]`)
+    if (!card) continue
+    const isAct = t.id === currentState?.activeTabId
+    const isAiAct = isAct && Boolean(currentState?.aiBusy) && !currentState?.aiPaused
+    card.classList.toggle('active', isAct)
+    card.classList.toggle('ai-active', isAiAct)
+    const titleEl = card.querySelector<HTMLSpanElement>('.codex-mini-title')
+    if (titleEl) {
+      let host = t.url || ''
+      try {
+        host = new URL(t.url).hostname || host
+      } catch {
+        // ignore
+      }
+      const nextLabel = (t.title && t.title !== t.url ? t.title : host).slice(0, 24)
+      if (titleEl.textContent !== nextLabel) titleEl.textContent = nextLabel
+    }
+    const thumb = tabThumbs.get(t.id)
+    if (thumb) {
+      const img = card.querySelector<HTMLImageElement>('img')
+      const ph = card.querySelector<HTMLSpanElement>('.codex-mini-ph')
+      if (img) {
+        const expected = `data:image/jpeg;base64,${thumb}`
+        if (img.src !== expected) img.src = expected
+        if (img.style.display !== 'block') img.style.display = 'block'
+      }
+      if (ph && ph.style.display !== 'none') ph.style.display = 'none'
+    }
+  }
 }
 
 function renderCodexMultiTabs(): void {
@@ -325,64 +441,20 @@ function renderCodexMultiTabs(): void {
   const showRail = connected && ordered.length >= 2 && !codexWallOpen
   codexTabRail.classList.toggle('show', showRail)
 
-  const renderCardsInto = (container: HTMLElement, list: ChromeTabInfo[]) => {
-    container.innerHTML = list
-      .map((t) => {
-        const isAct = t.id === currentState?.activeTabId
-        const isAiAct = isAct && Boolean(currentState?.aiBusy) && !currentState?.aiPaused
-        const thumb = tabThumbs.get(t.id)
-        let host = t.url || ''
-        try {
-          host = new URL(t.url).hostname || host
-        } catch {
-          // keep raw
-        }
-        const label = (t.title && t.title !== t.url ? t.title : host).slice(0, 24)
-        const thumbHtml = thumb
-          ? `<img src="data:image/jpeg;base64,${thumb}" alt="" />`
-          : `<span>${escapeHtml(host.slice(0, 20) || 'Tab')}</span>`
-        return (
-          `<div class="codex-mini-card ${isAct ? 'active' : ''} ${isAiAct ? 'ai-active' : ''}" data-codex-tab="${escapeHtml(t.id)}" title="单击切换小屏 · 双击跳转到 Chrome：${escapeHtml(t.title || t.url)}">` +
-          `<div class="codex-mini-in">` +
-          `<div class="codex-mini-thumb">${thumbHtml}<button class="codex-mini-jump" data-codex-jump="${escapeHtml(t.id)}" title="跳转到 Chrome 中的此标签页">↗</button></div>` +
-          `<div class="codex-mini-meta"><span class="codex-mini-dot"></span><span class="codex-mini-title">${escapeHtml(label)}</span></div>` +
-          `</div>` +
-          `</div>`
-        )
-      })
-      .join('')
-
-    container.querySelectorAll<HTMLDivElement>('.codex-mini-card').forEach((card) => {
-      const id = card.dataset.codexTab
-      if (!id) return
-      card.onclick = async (ev) => {
-        const jumpId = (ev.target as HTMLElement).getAttribute('data-codex-jump')
-        if (jumpId) {
-          ev.stopPropagation()
-          await handleFocusTab(jumpId)
-          return
-        }
-        const cached = tabThumbs.get(id)
-        if (cached) {
-          viewportImg.src = `data:image/jpeg;base64,${cached}`
-          frameRing.classList.add('visible')
-        }
-        const res = await orca.plugin.request('stage.attachTab', { tabId: id })
-        codexWallOpen = false
-        renderState(res.state)
-      }
-      card.ondblclick = async (ev) => {
-        ev.stopPropagation()
-        await handleFocusTab(id)
-      }
-    })
-  }
-
   if (codexWallOpen && ordered.length > 0) {
-    codexWallTitle.textContent = `真实 Chrome 多标签小窗 (${ordered.length}) · 单击切换 · 双击跳转`
-    renderCardsInto(codexWallGrid, ordered)
+    codexWallTitle.textContent = `AI 正在操作的多标签小窗 (${ordered.length}) · 单击切换 · 双击跳转`
+    patchCodexCards(codexWallGrid, ordered, 'wall')
   } else if (showRail) {
-    renderCardsInto(codexTabRail, ordered.slice(0, 10))
+    patchCodexCards(codexTabRail, ordered, 'rail')
+  } else {
+    if (renderedRailKey) {
+      renderedRailKey = ''
+      codexTabRail.innerHTML = ''
+    }
+    if (renderedWallKey) {
+      renderedWallKey = ''
+      codexWallGrid.innerHTML = ''
+    }
   }
 }
 
@@ -462,19 +534,28 @@ function renderTabGrid(): void {
 }
 
 function renderFrame(frame: FramePayload): void {
-  viewportImg.src = `data:image/jpeg;base64,${frame.data}`
-  frameRing.classList.add('visible')
-  emptyState.classList.add('hidden')
-  const tid = frame.tabId || currentState?.activeTabId
-  if (tid) tabThumbs.set(tid, frame.data)
-  if (currentState) {
-    currentState.fps = frame.fps
-    currentState.viewportWidth = frame.width
-    currentState.viewportHeight = frame.height
-  }
-  if (currentState?.overlayEnabled && overlayElements.length > 0) {
-    renderOverlayElements()
-  }
+  pendingFrame = frame
+  if (frameRafId !== null) return
+  frameRafId = requestAnimationFrame(() => {
+    frameRafId = null
+    const f = pendingFrame
+    pendingFrame = null
+    if (!f) return
+    viewportImg.src = `data:image/jpeg;base64,${f.data}`
+    frameRing.classList.add('visible')
+    codexIdleCard.classList.remove('show')
+    emptyState.classList.add('hidden')
+    const tid = f.tabId || currentState?.activeTabId
+    if (tid) tabThumbs.set(tid, f.data)
+    if (currentState) {
+      currentState.fps = f.fps
+      currentState.viewportWidth = f.width
+      currentState.viewportHeight = f.height
+    }
+    if (currentState?.overlayEnabled && overlayElements.length > 0) {
+      renderOverlayElements()
+    }
+  })
 }
 
 function renderOverlayElements(): void {
@@ -702,7 +783,7 @@ function renderDrawer(): void {
 
   // MCP + Extension + Inspector tab
   const mcpUrl = currentState?.mcpUrl || 'http://127.0.0.1:19222/mcp'
-  const mcpState = currentState?.mcpListening ? '运行中 · 20 工具' : '未监听'
+  const mcpState = currentState?.mcpListening ? '运行中 · 21 工具' : '未监听'
   const extPath = currentState?.extensionPath || ''
   const extBadge = currentState?.extensionConnected ? '已接入主 Chrome' : '未加载（可免重启直连主 Chrome）'
   const inspectHtml = lastInspect
@@ -845,9 +926,10 @@ viewportBox.addEventListener('mouseup', (ev) => {
 })
 
 viewportBox.addEventListener('mousemove', (ev) => {
-  if (inspectMode) return
+  // Performance: only stream mousemove hover events during active human takeover mode
+  if (inspectMode || !currentState?.aiPaused) return
   const now = Date.now()
-  if (now - lastMoveSentAt < 60) return
+  if (now - lastMoveSentAt < 65) return
   const pt = mapEventToChromeCoords(ev)
   if (!pt) return
   lastMoveSentAt = now
@@ -954,6 +1036,26 @@ cpBtnTakeover.onclick = async () => {
     const res = await orca.plugin.request('stage.setPaused', { paused: !(currentState?.aiPaused ?? false) })
     renderState(res.state)
   }
+}
+
+cpBtnPin.onclick = async () => {
+  const next = !(currentState?.pipPinned ?? false)
+  const res = await orca.plugin.request('stage.setPinned', { pinned: next })
+  renderState(res.state)
+  showToast(next ? '已固定小窗，操作完毕后保持打开' : '已取消固定，操作完毕将自动收起')
+}
+
+btnPeekCurrent.onclick = async () => {
+  if (tabs.length === 0) {
+    const listed = await orca.plugin.request('stage.listTabs')
+    tabs = listed.tabs
+  }
+  if (tabs.length === 0) {
+    showToast('Chrome 暂无可预览的网页标签页')
+    return
+  }
+  const res = await orca.plugin.request('stage.attachTab', { tabId: tabs[0].id })
+  renderState(res.state)
 }
 
 cpBtnOverlay.onclick = async () => {

@@ -25,6 +25,8 @@ export interface StageState {
   mcpListening: boolean
   pipOpen: boolean
   pipSupported: boolean
+  pipPinned: boolean
+  autoCloseCountdownSec: number | null
   uiMode: UiMode
   activeTabId: string | null
   operatedTabIds: string[]
@@ -211,6 +213,8 @@ declare module 'orca' {
     'stage.setDevice': { input: { device: DevicePreset }; output: { state: StageState } }
     'stage.setUiMode': { input: { mode: UiMode }; output: { state: StageState } }
     'stage.togglePip': { input?: { open?: boolean }; output: { state: StageState } }
+    'stage.setPinned': { input: { pinned: boolean }; output: { state: StageState } }
+    'stage.releaseTab': { input?: { tabId?: string; closeAll?: boolean }; output: { state: StageState } }
     'stage.setOverlay': { input: { enabled: boolean }; output: { state: StageState; elements: SnapshotElement[] } }
     'stage.refreshOverlay': { input?: undefined; output: { elements: SnapshotElement[] } }
     'stage.inspectAt': { input: { x: number; y: number }; output: { element: InspectResult | null } }

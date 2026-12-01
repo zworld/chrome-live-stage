@@ -147,10 +147,17 @@
       object-fit: cover;
       display: block;
     }
-    .codex-mini-jump {
+    .codex-mini-actions {
       position: absolute;
       top: 4px;
       right: 4px;
+      display: flex;
+      gap: 3px;
+      opacity: 0;
+      transition: opacity 0.14s ease;
+    }
+    .codex-mini-card:hover .codex-mini-actions { opacity: 1; }
+    .codex-mini-jump {
       border: 1px solid rgba(255, 255, 255, 0.2);
       border-radius: 5px;
       padding: 1px 5px;
@@ -159,11 +166,26 @@
       font-size: 9px;
       font-weight: 700;
       cursor: pointer;
-      opacity: 0;
-      transition: opacity 0.14s ease, background 0.14s ease;
+      transition: background 0.14s ease;
     }
-    .codex-mini-card:hover .codex-mini-jump { opacity: 1; }
     .codex-mini-jump:hover { background: #2563eb; border-color: #60a5fa; }
+    .codex-mini-close:hover { background: rgba(239, 68, 68, 0.85); border-color: #f87171; }
+    .codex-idle-card {
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      gap: 8px;
+      max-width: 300px;
+      padding: 20px 18px;
+      border-radius: 14px;
+      border: 1px dashed var(--orca-border, rgba(148, 163, 184, 0.3));
+      background: var(--orca-card, rgba(23, 25, 31, 0.65));
+    }
+    .codex-idle-card.show { display: flex; }
+    .codex-idle-title { font-size: 13px; font-weight: 700; color: var(--orca-foreground, #e5e7eb); }
+    .codex-idle-desc { font-size: 11px; line-height: 1.55; color: var(--orca-muted-foreground, #9ca3af); }
     .codex-mini-meta {
       display: flex;
       align-items: center;
@@ -837,7 +859,7 @@
 
       <div id="frameRing" class="codex-frame-ring">
         <div id="viewportBox" class="viewport-box" tabindex="0">
-          <img id="viewportImg" class="viewport-img" alt="Chrome Live Screencast" />
+          <img id="viewportImg" class="viewport-img" alt="Chrome Live Screencast" decoding="async" />
           <div id="overlayLayer" class="overlay-layer"></div>
           <div id="aiTargetBox" class="ai-target-box"></div>
           <div id="inspectBox" class="inspect-box"></div>
@@ -853,10 +875,21 @@
 
       <div id="stageCaption" class="stage-caption pro-only">点击/滚轮/中文输入直控真实 Chrome</div>
 
+      <div id="codexIdleCard" class="codex-idle-card">
+        <div class="codex-idle-title">✨ 已就绪 · 仅展示 AI 操作中的窗口</div>
+        <div class="codex-idle-desc">
+          AI 开始操控 Chrome 时会自动出现实时小窗（多 Tab 时自动并列展示），操作完毕后自动收起小窗、保留真实浏览器页面。
+        </div>
+        <div class="row" style="gap:6px;margin-top:2px;">
+          <button id="btnPeekCurrent" class="btn">👀 手动预览当前标签</button>
+        </div>
+      </div>
+
       <!-- Codex Minimal Floating Action Pill -->
       <div id="codexPill" class="codex-pill codex-only">
         <span id="cpDot" class="cp-dot"></span>
         <span id="cpText" class="cp-text">待命中 · 点画面可直接操作</span>
+        <button id="cpBtnPin" class="cp-btn" style="display:none" title="固定小窗不自动关闭">📌 固定</button>
         <button id="cpBtnOverlay" class="cp-btn">@e</button>
         <button id="cpBtnTakeover" class="cp-btn">✋ 接管</button>
       </div>

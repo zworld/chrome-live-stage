@@ -76,11 +76,12 @@ function connect() {
 async function listNormalTabs() {
   const all = await chrome.tabs.query({});
   return all
-    .filter((t) => typeof t.id === 'number' && t.url && !t.url.startsWith('chrome://') && !t.url.startsWith('devtools://'))
+    .map((t) => ({ ...t, _effectiveUrl: t.url || t.pendingUrl || '' }))
+    .filter((t) => typeof t.id === 'number' && t._effectiveUrl && !t._effectiveUrl.startsWith('chrome://') && !t._effectiveUrl.startsWith('devtools://'))
     .map((t) => ({
       id: String(t.id),
-      title: t.title || t.url || 'Untitled',
-      url: t.url || 'about:blank',
+      title: t.title || t._effectiveUrl || 'Untitled',
+      url: t._effectiveUrl || 'about:blank',
       type: 'page',
       ...(t.favIconUrl ? { faviconUrl: t.favIconUrl } : {})
     }));

@@ -41,9 +41,9 @@ export const STREAM_PRESETS: Record<
   StreamPreset,
   { quality: number; maxWidth: number; maxHeight: number; minFrameIntervalMs: number }
 > = {
-  lite: { quality: 46, maxWidth: 720, maxHeight: 540, minFrameIntervalMs: 165 },
-  balanced: { quality: 64, maxWidth: 960, maxHeight: 680, minFrameIntervalMs: 90 },
-  sharp: { quality: 80, maxWidth: 1280, maxHeight: 860, minFrameIntervalMs: 125 }
+  lite: { quality: 42, maxWidth: 680, maxHeight: 480, minFrameIntervalMs: 110 },
+  balanced: { quality: 54, maxWidth: 920, maxHeight: 640, minFrameIntervalMs: 55 },
+  sharp: { quality: 74, maxWidth: 1200, maxHeight: 820, minFrameIntervalMs: 80 }
 }
 
 export const DEVICE_PRESETS: Record<
@@ -460,15 +460,15 @@ export class CdpPageClient {
 
     // Capture one immediate bootstrap frame if the tab is static and Chrome hasn't repainted yet
     const tabAtStart = this.activeTabId
-    const sentAtStart = this.lastFrameSentAt
+    const sentAtStart = this.lastFrameAt
     setTimeout(() => {
       if (!this.streaming || !this.isAttached || this.activeTabId !== tabAtStart) return
-      if (this.lastFrameSentAt > sentAtStart) return
+      if (this.lastFrameAt > sentAtStart) return
       const trySnap = async (q: number): Promise<string | null> => {
         const res = (await this.send('Page.captureScreenshot', { format: 'jpeg', quality: q })) as { data?: string }
         return res?.data || null
       }
-      void trySnap(Math.min(55, cfg.quality))
+      void trySnap(Math.min(52, cfg.quality))
         .then(async (data) => {
           if (!data || this.activeTabId !== tabAtStart) return
           let finalData = data
@@ -478,7 +478,7 @@ export class CdpPageClient {
             finalData = smaller
           }
           const now = Date.now()
-          this.lastFrameSentAt = now
+          this.lastFrameAt = now
           this.callbacks.onFrame({
             data: finalData,
             width: this.lastViewport.width,
@@ -488,7 +488,7 @@ export class CdpPageClient {
           })
         })
         .catch(() => {})
-    }, 180)
+    }, 140)
   }
 
   async stopScreencast(): Promise<void> {

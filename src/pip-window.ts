@@ -232,15 +232,18 @@ export function renderPipHtml(mcpPort: number): string {
     font-size: 9.5px; color: #64748b;
   }
   .mini-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .mini-acts {
+    position: absolute; top: 3px; right: 3px; display: flex; gap: 3px;
+    opacity: 0; transition: opacity 0.12s ease;
+  }
+  .mini-card:hover .mini-acts { opacity: 1; }
   .mini-jump {
-    position: absolute; top: 3px; right: 3px;
     border: none; border-radius: 4px; padding: 1px 4px;
     background: rgba(15, 23, 42, 0.85); color: #f8fafc;
     font-size: 9px; font-weight: 700; cursor: pointer;
-    opacity: 0; transition: opacity 0.12s ease;
   }
-  .mini-card:hover .mini-jump { opacity: 1; }
   .mini-jump:hover { background: #2563eb; }
+  .mini-close:hover { background: rgba(239, 68, 68, 0.85); }
   .mini-meta {
     display: flex; align-items: center; gap: 4px;
     padding: 3px 5px; font-size: 9.5px; font-weight: 600; color: #cbd5e1;
@@ -333,8 +336,8 @@ export function renderPipHtml(mcpPort: number): string {
 
     <div id="stageArea" class="stage-area">
       <div id="stage" class="stage" title="观看态：拖拽可挪动小窗，双击跳转 Chrome，滚轮直控页面">
-        <img id="frameImg" style="display:none" />
-        <div id="empty" class="empty">正在连接 Orca Chrome Live Stage…<br/>连接后将实时同步 Chrome 画面</div>
+        <img id="frameImg" style="display:none" decoding="async" />
+        <div id="empty" class="empty">正在连接 Orca Chrome Live Stage…<br/>AI 开始操作 Chrome 时自动同步画面</div>
         <div id="aiBox" class="ai-box"></div>
         <div id="aiDot" class="ai-dot">
           <div class="ai-dot-c"></div>
@@ -345,6 +348,7 @@ export function renderPipHtml(mcpPort: number): string {
       <div id="pill" class="pill" title="按住空白处也可拖动悬浮小窗">
         <span id="dot" class="dot"></span>
         <span id="pillText" class="pill-text">拖拽挪窗 · 双击跳 Chrome</span>
+        <button id="btnPin" class="pbtn" style="display:none" title="固定悬浮窗不自动关闭">📌 固定</button>
         <button id="btnJump" class="pbtn" title="跳转到真实 Chrome 正在操作的标签页">↗ 跳转</button>
         <button id="btnAction" class="pbtn">✋ 接管</button>
       </div>
@@ -373,6 +377,7 @@ const empty = document.getElementById('empty');
 const pill = document.getElementById('pill');
 const dot = document.getElementById('dot');
 const pillText = document.getElementById('pillText');
+const btnPin = document.getElementById('btnPin');
 const btnJump = document.getElementById('btnJump');
 const btnAction = document.getElementById('btnAction');
 const aiBox = document.getElementById('aiBox');
@@ -381,11 +386,15 @@ const aiDotLbl = document.getElementById('aiDotLbl');
 const stage = document.getElementById('stage');
 const ime = document.getElementById('ime');
 
-let state = { viewportWidth: 1280, viewportHeight: 800, aiPaused: false, humanRequestReason: null, activeTabId: null, operatedTabIds: [] };
+let state = { viewportWidth: 1280, viewportHeight: 800, aiPaused: false, humanRequestReason: null, activeTabId: null, operatedTabIds: [], pipPinned: false, autoCloseCountdownSec: null };
 let tabs = [];
 let operatedTabIds = [];
 const thumbs = new Map();
 let wallOpen = false;
+let railKey = '';
+let wallKey = '';
+let pendingFrame = null;
+let rafId = null;
 let hideTimer = null;
 let toastTimer = null;
 let composing = false;
@@ -417,23 +426,82 @@ function esc(s) {
 }
 
 function getOrderedStageTabs() {
+  // Strictly show ONLY tabs AI is actively operating on (never unrelated Chrome tabs!)
   const byId = new Map(tabs.map((t) => [t.id, t]));
-  const ids = [];
+  const ordered = [];
   const seen = new Set();
-  const push = (id) => {
-    if (id && byId.has(id) && !seen.has(id)) { seen.add(id); ids.push(id); }
-  };
-  push(state.activeTabId);
-  for (const id of operatedTabIds) push(id);
-  for (const t of tabs) push(t.id);
-  return ids.map((id) => byId.get(id)).filter(Boolean);
+  for (const id of operatedTabIds) {
+    if (id && byId.has(id) && !seen.has(id)) {
+      seen.add(id);
+      ordered.push(byId.get(id));
+    }
+  }
+  return ordered;
+}
+
+function patchCards(container, list, isWall) {
+  const nextKey = list.map((t) => t.id).join(',');
+  const prevKey = isWall ? wallKey : railKey;
+  if (nextKey !== prevKey) {
+    if (isWall) wallKey = nextKey;
+    else railKey = nextKey;
+
+    container.innerHTML = list.map((t) => {
+      let host = t.url || '';
+      try { host = new URL(t.url).hostname || host; } catch {}
+      const label = (t.title && t.title !== t.url ? t.title : host).slice(0, 22);
+      return '<div class="mini-card" data-tab-id="' + esc(t.id) + '" title="单击切换小屏 · 双击跳回 Chrome：' + esc(t.title || t.url) + '">' +
+        '<div class="mini-card-in">' +
+          '<div class="mini-thumb"><span class="mini-ph">' + esc(host.slice(0, 18) || 'Tab') + '</span><img style="display:none" decoding="async" />' +
+            '<div class="mini-acts"><button class="mini-jump" data-jump-id="' + esc(t.id) + '" title="跳转到此 Chrome 标签页">↗</button><button class="mini-jump mini-close" data-close-id="' + esc(t.id) + '" title="关闭此小窗">×</button></div>' +
+          '</div>' +
+          '<div class="mini-meta"><span class="mini-dot"></span><span class="mini-title">' + esc(label) + '</span></div>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+
+    container.querySelectorAll('.mini-card').forEach((el) => {
+      const id = el.getAttribute('data-tab-id');
+      el.onclick = (e) => {
+        const j = e.target.getAttribute?.('data-jump-id');
+        if (j) { e.stopPropagation(); jumpToChrome(j); return; }
+        const c = e.target.getAttribute?.('data-close-id');
+        if (c) { e.stopPropagation(); send({ type: 'releaseTab', tabId: c }); return; }
+        if (id) {
+          const cached = thumbs.get(id);
+          if (cached) { frameImg.src = 'data:image/jpeg;base64,' + cached; frameImg.style.display = 'block'; empty.style.display = 'none'; }
+          send({ type: 'attachTab', tabId: id });
+          if (wallOpen) { wallOpen = false; renderMultiTabUi(); }
+        }
+      };
+      el.ondblclick = (e) => { e.stopPropagation(); if (id) jumpToChrome(id); };
+    });
+  }
+
+  // Fast in-place patch (zero DOM rebuild on frame/state ticks)
+  for (const t of list) {
+    const card = container.querySelector('[data-tab-id="' + CSS.escape(t.id) + '"]');
+    if (!card) continue;
+    const isAct = t.id === state.activeTabId;
+    const isAiAct = isAct && Boolean(state.aiBusy) && !state.aiPaused;
+    card.classList.toggle('active', isAct);
+    card.classList.toggle('ai-active', isAiAct);
+    const thumb = thumbs.get(t.id);
+    if (thumb) {
+      const img = card.querySelector('img');
+      const ph = card.querySelector('.mini-ph');
+      if (img) {
+        const expected = 'data:image/jpeg;base64,' + thumb;
+        if (img.src !== expected) img.src = expected;
+        if (img.style.display !== 'block') img.style.display = 'block';
+      }
+      if (ph && ph.style.display !== 'none') ph.style.display = 'none';
+    }
+  }
 }
 
 function renderMultiTabUi() {
   const ordered = getOrderedStageTabs();
-  const operatedCount = ordered.filter((t) => t.id === state.activeTabId || operatedTabIds.includes(t.id)).length;
-  const displayTabs = wallOpen ? ordered : ordered.slice(0, Math.max(operatedCount, Math.min(ordered.length, 6)));
-
   if (ordered.length > 1) {
     btnWall.style.display = 'inline-flex';
     btnWall.textContent = wallOpen ? '◻ 单窗' : '⊞ ' + ordered.length;
@@ -445,47 +513,33 @@ function renderMultiTabUi() {
 
   stageArea.classList.toggle('hidden', wallOpen);
   wallArea.classList.toggle('show', wallOpen);
-  const showRail = !wallOpen && (operatedCount >= 2 || ordered.length >= 2);
+  const showRail = !wallOpen && ordered.length >= 2;
   tabRail.classList.toggle('show', showRail);
 
-  const buildCards = (container, list) => {
-    container.innerHTML = list.map((t) => {
-      const isAct = t.id === state.activeTabId;
-      const isAiAct = isAct && Boolean(state.aiBusy) && !state.aiPaused;
-      const thumb = thumbs.get(t.id);
-      let host = t.url || '';
-      try { host = new URL(t.url).hostname || host; } catch {}
-      const label = (t.title && t.title !== t.url ? t.title : host).slice(0, 22);
-      const thumbHtml = thumb
-        ? '<img src="data:image/jpeg;base64,' + thumb + '" />'
-        : '<span>' + esc(host.slice(0, 18) || 'Tab') + '</span>';
-      return '<div class="mini-card ' + (isAct ? 'active' : '') + (isAiAct ? ' ai-active' : '') + '" data-tab-id="' + esc(t.id) + '" title="单击切换小屏 · 双击跳回 Chrome：' + esc(t.title || t.url) + '">' +
-        '<div class="mini-card-in">' +
-          '<div class="mini-thumb">' + thumbHtml + '<button class="mini-jump" data-jump-id="' + esc(t.id) + '" title="跳转到此 Chrome 标签页">↗</button></div>' +
-          '<div class="mini-meta"><span class="mini-dot"></span><span class="mini-title">' + esc(label) + '</span></div>' +
-        '</div>' +
-      '</div>';
-    }).join('');
+  if (wallOpen) patchCards(wallArea, ordered, true);
+  else if (showRail) patchCards(tabRail, ordered, false);
+  else {
+    if (railKey) { railKey = ''; tabRail.innerHTML = ''; }
+    if (wallKey) { wallKey = ''; wallArea.innerHTML = ''; }
+  }
+}
 
-    container.querySelectorAll('.mini-card').forEach((el) => {
-      const id = el.getAttribute('data-tab-id');
-      el.onclick = (e) => {
-        const j = e.target.getAttribute?.('data-jump-id');
-        if (j) { e.stopPropagation(); jumpToChrome(j); return; }
-        if (id) {
-          send({ type: 'attachTab', tabId: id });
-          if (wallOpen) { wallOpen = false; renderMultiTabUi(); }
-        }
-      };
-      el.ondblclick = (e) => {
-        e.stopPropagation();
-        if (id) jumpToChrome(id);
-      };
-    });
-  };
-
-  if (wallOpen) buildCards(wallArea, ordered);
-  else if (showRail) buildCards(tabRail, displayTabs);
+function paintFrame(f) {
+  pendingFrame = f;
+  if (rafId !== null) return;
+  rafId = requestAnimationFrame(() => {
+    rafId = null;
+    const cur = pendingFrame;
+    pendingFrame = null;
+    if (!cur) return;
+    frameImg.src = 'data:image/jpeg;base64,' + cur.data;
+    frameImg.style.display = 'block';
+    empty.style.display = 'none';
+    state.viewportWidth = cur.width;
+    state.viewportHeight = cur.height;
+    const tid = cur.tabId || state.activeTabId;
+    if (tid) thumbs.set(tid, cur.data);
+  });
 }
 
 function connectWs() {
@@ -498,13 +552,7 @@ function connectWs() {
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
     if (m.type === 'frame') {
-      frameImg.src = 'data:image/jpeg;base64,' + m.frame.data;
-      frameImg.style.display = 'block';
-      empty.style.display = 'none';
-      state.viewportWidth = m.frame.width;
-      state.viewportHeight = m.frame.height;
-      const tid = m.frame.tabId || state.activeTabId;
-      if (tid) thumbs.set(tid, m.frame.data);
+      paintFrame(m.frame);
     } else if (m.type === 'tabThumb' && m.thumb?.tabId) {
       thumbs.set(m.thumb.tabId, m.thumb.data);
       renderMultiTabUi();
@@ -521,6 +569,9 @@ function connectWs() {
       shell.classList.toggle('ai-busy', isBusy);
       shell.classList.toggle('paused', Boolean(state.aiPaused));
       hdrDot.className = 'hdr-dot' + (state.aiPaused ? ' paused' : isBusy ? ' busy' : '');
+      const showPin = Boolean(typeof state.autoCloseCountdownSec === 'number' || state.pipPinned);
+      btnPin.style.display = showPin ? 'inline-block' : 'none';
+      btnPin.textContent = state.pipPinned ? '📌 已固定' : '📌 固定';
       if (state.humanRequestReason) {
         dot.className = 'dot paused';
         pillText.textContent = '✋ ' + state.humanRequestReason;
@@ -534,6 +585,11 @@ function connectWs() {
       } else if (isBusy) {
         dot.className = 'dot busy';
         pillText.textContent = state.aiStatusText || 'AI 操作中…';
+        btnAction.className = 'pbtn';
+        btnAction.textContent = '✋ 接管';
+      } else if (typeof state.autoCloseCountdownSec === 'number') {
+        dot.className = 'dot';
+        pillText.textContent = '已完成 · ' + state.autoCloseCountdownSec + 's后关闭';
         btnAction.className = 'pbtn';
         btnAction.textContent = '✋ 接管';
       } else {
@@ -582,6 +638,12 @@ stageArea.addEventListener('mousedown', (e) => {
 });
 
 btnWall.onclick = (e) => { e.stopPropagation(); wallOpen = !wallOpen; renderMultiTabUi(); };
+btnPin.onclick = (e) => {
+  e.stopPropagation();
+  const next = !state.pipPinned;
+  send({ type: 'setPinned', pinned: next });
+  showToast(next ? '📌 已固定悬浮窗' : '已恢复完工自动收起');
+};
 btnJumpTop.onclick = (e) => { e.stopPropagation(); jumpToChrome(); };
 btnJump.onclick = (e) => { e.stopPropagation(); jumpToChrome(); };
 btnExpand.onclick = (e) => { e.stopPropagation(); nativeCmd('toggleExpand'); };

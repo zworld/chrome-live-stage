@@ -36,7 +36,16 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.equal(initial.state.uiMode, 'codex')
     assert.equal(initial.state.extensionConnected, false)
     assert.equal(initial.state.pipOpen, false)
+    assert.equal(initial.state.pipPinned, false)
+    assert.equal(initial.state.autoCloseCountdownSec, null)
     assert.ok(Array.isArray(initial.state.operatedTabIds))
+
+    const pinned = await w.request('stage.setPinned', { pinned: true })
+    assert.equal(pinned.state.pipPinned, true)
+
+    const released = await w.request('stage.releaseTab', { closeAll: true })
+    assert.equal(released.state.operatedTabIds.length, 0)
+    assert.equal(released.state.pipPinned, false)
     assert.ok(typeof initial.state.extensionPath === 'string' && initial.state.extensionPath.includes('chrome-extension'))
 
     const proMode = await w.request('stage.setUiMode', { mode: 'pro' })
@@ -181,9 +190,11 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.ok(html.includes('tabRail'))
     assert.ok(html.includes('wallArea'))
     assert.ok(html.includes('toggleExpand'))
+    assert.ok(html.includes('requestAnimationFrame'))
+    assert.ok(html.includes('btnPin'))
   })
 
-  test('LocalMcpBridge exposes 20 tools, multi-tab tabId, chrome_focus_tab, /pip-ui and WS upgrade', async () => {
+  test('LocalMcpBridge exposes 21 tools, multi-tab tabId, chrome_focus_tab, chrome_finish_session, /pip-ui and WS upgrade', async () => {
     const wsUpgrades: string[] = []
     const bridge = new LocalMcpBridge({
       listTools: () => worker.MCP_TOOLS,
@@ -209,12 +220,13 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     const list = await bridge.handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
     const tools = (list.result as { tools: { name: string; inputSchema?: { properties?: Record<string, unknown> } }[] })
       .tools
-    assert.equal(tools.length, 20)
+    assert.equal(tools.length, 21)
     assert.ok(tools.some((t) => t.name === 'chrome_request_human'))
     assert.ok(tools.some((t) => t.name === 'chrome_set_viewport'))
     assert.ok(tools.some((t) => t.name === 'chrome_screenshot'))
     assert.ok(tools.some((t) => t.name === 'chrome_open_pip'))
     assert.ok(tools.some((t) => t.name === 'chrome_focus_tab'))
+    assert.ok(tools.some((t) => t.name === 'chrome_finish_session'))
     const navTool = tools.find((t) => t.name === 'chrome_navigate')
     assert.ok(Boolean(navTool?.inputSchema?.properties?.tabId))
 
