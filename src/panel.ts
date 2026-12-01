@@ -24,6 +24,7 @@ const appRoot = $<HTMLDivElement>('appRoot')
 const codexStatusPill = $<HTMLDivElement>('codexStatusPill')
 const codexStatusText = $<HTMLSpanElement>('codexStatusText')
 const codexTitle = $<HTMLSpanElement>('codexTitle')
+const btnCodexJump = $<HTMLButtonElement>('btnCodexJump')
 const btnCodexPip = $<HTMLButtonElement>('btnCodexPip')
 const btnToPro = $<HTMLButtonElement>('btnToPro')
 const btnToCodex = $<HTMLButtonElement>('btnToCodex')
@@ -31,6 +32,7 @@ const btnToCodex = $<HTMLButtonElement>('btnToCodex')
 const statusPill = $<HTMLDivElement>('statusPill')
 const statusText = $<HTMLSpanElement>('statusText')
 const tabSelect = $<HTMLSelectElement>('tabSelect')
+const btnFocusTab = $<HTMLButtonElement>('btnFocusTab')
 const btnNewTab = $<HTMLButtonElement>('btnNewTab')
 const btnCloseTab = $<HTMLButtonElement>('btnCloseTab')
 const btnTakeover = $<HTMLButtonElement>('btnTakeover')
@@ -156,6 +158,8 @@ function renderState(s: StageState): void {
 
   const enabled = s.connected && Boolean(s.activeTabId)
   tabSelect.disabled = !s.connected
+  btnFocusTab.disabled = !enabled
+  btnCodexJump.disabled = !enabled
   btnNewTab.disabled = !s.connected
   btnCloseTab.disabled = !enabled
   btnOverlay.disabled = !enabled
@@ -236,7 +240,8 @@ function renderState(s: StageState): void {
 
   if (s.connected) {
     emptyState.classList.add('hidden')
-    frameRing.classList.add('visible')
+    const hasFrame = Boolean(viewportImg.getAttribute('src')) && Boolean(s.activeTabId)
+    frameRing.classList.toggle('visible', hasFrame)
     stageCaption.classList.add('visible')
     codexPill.classList.add('visible')
     const devLabel =
@@ -316,11 +321,18 @@ function renderTabGrid(): void {
     card.innerHTML =
       `<div class="tab-card-top">` +
       `<span class="tab-card-title">${escapeHtml(t.title || host)}</span>` +
+      `<button class="btn icon" data-jump="${escapeHtml(t.id)}" title="在 Chrome 中打开此标签页" style="height:18px;width:18px;font-size:10px;">↗</button>` +
       `<button class="btn icon" data-close="${escapeHtml(t.id)}" style="height:18px;width:18px;font-size:10px;">×</button>` +
       `</div>` +
       `<div class="tab-card-url">${escapeHtml(host)}</div>`
     card.onclick = async (ev) => {
       const target = ev.target as HTMLElement
+      const jumpId = target.getAttribute('data-jump')
+      if (jumpId) {
+        ev.stopPropagation()
+        await handleFocusTab(jumpId)
+        return
+      }
       const closeId = target.getAttribute('data-close')
       if (closeId) {
         ev.stopPropagation()
@@ -579,7 +591,7 @@ function renderDrawer(): void {
 
   // MCP + Extension + Inspector tab
   const mcpUrl = currentState?.mcpUrl || 'http://127.0.0.1:19222/mcp'
-  const mcpState = currentState?.mcpListening ? '运行中 · 19 工具' : '未监听'
+  const mcpState = currentState?.mcpListening ? '运行中 · 20 工具' : '未监听'
   const extPath = currentState?.extensionPath || ''
   const extBadge = currentState?.extensionConnected ? '已接入主 Chrome' : '未加载（可免重启直连主 Chrome）'
   const inspectHtml = lastInspect
@@ -787,6 +799,19 @@ async function handleTogglePip(): Promise<void> {
 }
 btnPip.onclick = handleTogglePip
 btnCodexPip.onclick = handleTogglePip
+
+async function handleFocusTab(tabId?: string): Promise<void> {
+  if (!currentState?.connected) return
+  try {
+    await orca.plugin.request('stage.focusTab', tabId ? { tabId } : {})
+    showToast('已跳转到真实 Chrome 标签页')
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err))
+  }
+}
+btnCodexJump.onclick = () => void handleFocusTab()
+btnFocusTab.onclick = () => void handleFocusTab()
+codexTitle.onclick = () => void handleFocusTab()
 
 cpBtnTakeover.onclick = async () => {
   if (currentState?.humanRequestReason) {

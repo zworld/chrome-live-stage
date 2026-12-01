@@ -132,6 +132,10 @@ export class ChromeExtensionBridge {
     await this.request({ action: 'attachTab', tabId })
   }
 
+  async focusTab(tabId: string): Promise<void> {
+    await this.request({ action: 'focusTab', tabId })
+  }
+
   async detachTab(): Promise<void> {
     if (!this.connected) return
     await this.request({ action: 'detachTab' }).catch(() => {})

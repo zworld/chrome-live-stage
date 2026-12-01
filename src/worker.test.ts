@@ -168,14 +168,17 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.equal(bridge.connected, false)
   })
 
-  test('renderPipHtml embeds WebSocket pip endpoint and takeover controls', () => {
+  test('renderPipHtml embeds WebSocket pip endpoint, auto-reconnect, jump-to-tab, and takeover controls', () => {
     const html = renderPipHtml(19222)
     assert.ok(html.includes('ws://127.0.0.1:19222/pip'))
     assert.ok(html.includes('pip-shell'))
     assert.ok(html.includes('btnAction'))
+    assert.ok(html.includes('btnJump'))
+    assert.ok(html.includes('focusTab'))
+    assert.ok(html.includes('connectWs'))
   })
 
-  test('LocalMcpBridge exposes 19 tools, multi-tab tabId, /pip-ui and WS upgrade', async () => {
+  test('LocalMcpBridge exposes 20 tools, multi-tab tabId, chrome_focus_tab, /pip-ui and WS upgrade', async () => {
     const wsUpgrades: string[] = []
     const bridge = new LocalMcpBridge({
       listTools: () => worker.MCP_TOOLS,
@@ -201,11 +204,12 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     const list = await bridge.handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
     const tools = (list.result as { tools: { name: string; inputSchema?: { properties?: Record<string, unknown> } }[] })
       .tools
-    assert.equal(tools.length, 19)
+    assert.equal(tools.length, 20)
     assert.ok(tools.some((t) => t.name === 'chrome_request_human'))
     assert.ok(tools.some((t) => t.name === 'chrome_set_viewport'))
     assert.ok(tools.some((t) => t.name === 'chrome_screenshot'))
     assert.ok(tools.some((t) => t.name === 'chrome_open_pip'))
+    assert.ok(tools.some((t) => t.name === 'chrome_focus_tab'))
     const navTool = tools.find((t) => t.name === 'chrome_navigate')
     assert.ok(Boolean(navTool?.inputSchema?.properties?.tabId))
 

@@ -1,9 +1,14 @@
 import Cocoa
 import WebKit
 
+final class PipPanel: NSPanel {
+    // Never auto-close the floating PiP window when pressing Escape.
+    override func cancelOperation(_ sender: Any?) {}
+}
+
 @MainActor
 final class PipDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    var panel: NSPanel!
+    var panel: PipPanel!
     let targetURL: URL
 
     init(url: URL) {
@@ -30,7 +35,7 @@ final class PipDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .fullSizeContentView,
             .nonactivatingPanel
         ]
-        let p = NSPanel(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
+        let p = PipPanel(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
         p.title = "Chrome Live Stage · PiP"
         p.titleVisibility = .hidden
         p.titlebarAppearsTransparent = true

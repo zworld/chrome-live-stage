@@ -164,6 +164,15 @@ async function handleRequest(msg) {
       await chrome.tabs.update(num, { active: true }).catch(() => {});
       return reply(true, { ok: true, tabId: String(num) });
     }
+    if (action === 'focusTab') {
+      const num = Number(msg.tabId || attachedTabId);
+      if (!Number.isFinite(num)) throw new Error('无效的 tabId');
+      const tab = await chrome.tabs.update(num, { active: true });
+      if (tab && typeof tab.windowId === 'number') {
+        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+      }
+      return reply(true, { ok: true, tabId: String(num) });
+    }
     if (action === 'detachTab') {
       if (attachedTabId !== null) {
         await chrome.debugger.detach({ tabId: attachedTabId }).catch(() => {});

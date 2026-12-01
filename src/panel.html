@@ -47,6 +47,12 @@
       overflow: hidden;
       text-overflow: ellipsis;
       color: var(--orca-muted-foreground, #6b7280);
+      cursor: pointer;
+      transition: color 0.15s ease;
+    }
+    .codex-title:hover {
+      color: var(--orca-primary, #3b82f6);
+      text-decoration: underline;
     }
 
     /* Pro Multi-Row Header */
@@ -631,7 +637,8 @@
         <span class="status-dot"></span>
         <span id="codexStatusText">未连接</span>
       </div>
-      <span id="codexTitle" class="codex-title">Chrome Live Stage</span>
+      <span id="codexTitle" class="codex-title" title="点击跳转到真实 Chrome 中正在操作的标签页">Chrome Live Stage</span>
+      <button id="btnCodexJump" class="btn" title="跳转到真实 Chrome 中正在操作的标签页" disabled>↗ 跳转</button>
       <button id="btnCodexPip" class="btn" title="弹出 macOS 全局置顶悬浮小窗（真画中画）">🪟 悬浮</button>
       <button id="btnToPro" class="btn" title="展开专业开发者模式">🛠 专业</button>
     </div>
@@ -657,6 +664,7 @@
         <select id="tabSelect" class="select-sm tab-select" title="切换真实 Chrome 标签页" disabled>
           <option value="">暂无标签页</option>
         </select>
+        <button id="btnFocusTab" class="btn icon" title="跳转到真实 Chrome 中正在操作的标签页" disabled>↗</button>
         <button id="btnNewTab" class="btn icon" title="新建标签页" disabled>+</button>
         <button id="btnCloseTab" class="btn icon" title="关闭当前标签页" disabled>×</button>
         <select id="deviceSelect" class="select-sm" title="视口模拟" disabled>

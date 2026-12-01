@@ -1,6 +1,10 @@
+import { execFile } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
+
+const execFileAsync = promisify(execFile)
 import {
   CdpPageClient,
   discoverChromeEndpoint,
@@ -30,6 +34,30 @@ import type { SimpleWsClient } from './ws-server'
 const MAX_LOG_ITEMS = 80
 const STORAGE_MACROS = 'saved_macros_v1'
 const STORAGE_UI_MODE = 'ui_mode_v1'
+const STORAGE_PIP_OPEN = 'pip_open_v1'
+
+async function bringChromeWindowToFront(cdpPort: number | null): Promise<void> {
+  if (process.platform !== 'darwin') return
+  if (cdpPort) {
+    try {
+      const { stdout } = await execFileAsync('lsof', ['-nP', `-iTCP:${cdpPort}`, '-sTCP:LISTEN', '-Fp'], {
+        timeout: 2500
+      })
+      const match = stdout.match(/^p(\d+)/m)
+      if (match) {
+        const pid = Number(match[1])
+        if (Number.isFinite(pid) && pid > 0) {
+          const jxa = `ObjC.import("AppKit"); const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid}); app.isNil() ? false : app.activateWithOptions(3);`
+          const res = await execFileAsync('osascript', ['-l', 'JavaScript', '-e', jxa], { timeout: 2500 })
+          if (res.stdout.trim() === 'true') return
+        }
+      }
+    } catch {
+      // fall through to generic Chrome activation
+    }
+  }
+  await execFileAsync('open', ['-a', 'Google Chrome'], { timeout: 2500 }).catch(() => {})
+}
 
 let activeCleanup: (() => Promise<void>) | null = null
 
@@ -230,10 +258,21 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'chrome_open_pip',
-    description: '打开或关闭 macOS 全局置顶悬浮画中画小窗（脱离 Orca 主窗口，切到其他软件也能在屏幕角落实时观看与接管 Chrome）。',
+    description:
+      '打开或关闭 macOS 全局置顶悬浮画中画小窗（脱离 Orca 主窗口，切到其他软件也能在屏幕角落实时观看与接管 Chrome）。注意：AI 操作完成后请勿调用 open:false 自动关闭悬浮小窗，也不要关闭浏览器标签页，保持小屏与页面常驻供用户继续查看和跳转。',
     inputSchema: {
       type: 'object',
-      properties: { open: { type: 'boolean', description: 'true 打开悬浮小窗，false 关闭' } }
+      properties: { open: { type: 'boolean', description: 'true 打开悬浮小窗，false 关闭（仅在用户明确要求关闭时调用）' } }
+    }
+  },
+  {
+    name: 'chrome_focus_tab',
+    description: '将真实 Google Chrome 窗口置前并跳转到当前正在操作（或指定 tabId）的浏览器标签页。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'string', description: '可选，要跳转的标签页 ID，默认当前正在操作的标签页' }
+      }
     }
   },
   {
@@ -280,12 +319,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let savedMacros: SavedMacro[] = []
   let lastFrame: FramePayload | null = null
   let savedUiMode: UiMode = 'codex'
+  let savedPipOpen = false
+  let shuttingDown = false
 
   try {
     const rawMacros = await orca.storage.get(STORAGE_MACROS)
     if (Array.isArray(rawMacros)) savedMacros = rawMacros as unknown as SavedMacro[]
     const rawMode = await orca.storage.get(STORAGE_UI_MODE)
     if (rawMode === 'pro' || rawMode === 'codex') savedUiMode = rawMode
+    const rawPip = await orca.storage.get(STORAGE_PIP_OPEN)
+    if (rawPip === true) savedPipOpen = true
   } catch {
     // defaults
   }
@@ -305,6 +348,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const pipManager = new MacOsPipManager({
     onStateChange: (open) => {
       state.pipOpen = open
+      if (!shuttingDown) {
+        void orca.storage.set(STORAGE_PIP_OPEN, open).catch(() => {})
+      }
       pushState()
     },
     onLog: (msg) => orca.log(msg)
@@ -784,8 +830,39 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       recordAction('user', '关闭悬浮小窗', '已收回至 Orca 侧边小屏')
     }
     state.pipOpen = pipManager.isOpen
+    await orca.storage.set(STORAGE_PIP_OPEN, state.pipOpen).catch(() => {})
     pushState()
     return { ...state }
+  }
+
+  async function focusChromeTab(tabId?: string): Promise<{ ok: boolean; tabId: string | null; url: string | null }> {
+    const targetId = tabId || state.activeTabId
+    if (!targetId) {
+      if (state.connected) {
+        await bringChromeWindowToFront(state.cdpSource === 'extension' ? null : state.cdpPort)
+        return { ok: true, tabId: null, url: state.activeUrl || null }
+      }
+      throw new Error('当前未连接任何 Chrome 标签页')
+    }
+
+    if (targetId !== state.activeTabId) {
+      await attachTabById(targetId).catch(() => {})
+    }
+
+    if (state.cdpSource === 'extension' && extBridge.connected) {
+      await extBridge.focusTab(targetId).catch(() => {})
+      await bringChromeWindowToFront(null)
+    } else {
+      await cdp.send('Page.bringToFront').catch(() => {})
+      if (state.cdpPort) {
+        await fetch(`http://127.0.0.1:${state.cdpPort}/json/activate/${encodeURIComponent(targetId)}`).catch(() => {})
+      }
+      await bringChromeWindowToFront(state.cdpPort)
+    }
+
+    const active = tabs.find((t) => t.id === targetId)
+    recordAction('user', '跳转到 Chrome 标签页', active?.title || state.activeTitle || state.activeUrl || targetId)
+    return { ok: true, tabId: targetId, url: active?.url || state.activeUrl || null }
   }
 
   async function handleMcpTool(name: string, args: Record<string, unknown>): Promise<unknown> {
@@ -1010,6 +1087,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         return { ok: true, pipOpen: next.pipOpen, pipSupported: next.pipSupported }
       }
 
+      case 'chrome_focus_tab': {
+        return await focusChromeTab(optTabId)
+      }
+
       case 'chrome_request_human': {
         const reason = String(args.reason || '请协助完成当前页面操作（如登录/验证）')
         const timeoutMs = Math.min(300_000, Math.max(5_000, Number(args.timeoutMs || 120_000)))
@@ -1085,6 +1166,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             pushState()
           } else if (m.type === 'resolveHuman') {
             resolvePendingHuman('在悬浮小窗点击交还给 AI')
+          } else if (m.type === 'focusTab') {
+            await focusChromeTab(typeof m.tabId === 'string' ? m.tabId : undefined)
           } else if (m.type === 'setUiMode' && (m.mode === 'codex' || m.mode === 'pro')) {
             state.uiMode = m.mode
             await orca.storage.set(STORAGE_UI_MODE, state.uiMode).catch(() => {})
@@ -1287,6 +1370,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('stage.togglePip', async (input) => ({
     state: await togglePipWindow(input?.open)
   }))
+
+  orca.panels.handle('stage.focusTab', async (input) => await focusChromeTab(input?.tabId))
 
   orca.panels.handle('stage.setOverlay', async ({ enabled }) => {
     state.overlayEnabled = enabled
@@ -1516,7 +1601,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     void updateStatusBar()
   }
 
+  if (savedPipOpen && !isTestEnv && pipManager.supported) {
+    void togglePipWindow(true).catch(() => {})
+  }
+
   activeCleanup = async () => {
+    shuttingDown = true
     if (pendingHumanResolver) {
       pendingHumanResolver({ resumedByUser: false, note: 'worker deactivated' })
       pendingHumanResolver = null

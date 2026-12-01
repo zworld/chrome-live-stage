@@ -166,6 +166,7 @@ declare module 'orca' {
     'stage.launchChrome': { input?: { url?: string }; output: { state: StageState; tabs: ChromeTabInfo[] } }
     'stage.listTabs': { input?: undefined; output: { tabs: ChromeTabInfo[]; activeTabId: string | null } }
     'stage.attachTab': { input: { tabId: string }; output: { state: StageState } }
+    'stage.focusTab': { input?: { tabId?: string }; output: { ok: boolean; tabId: string | null; url: string | null } }
     'stage.newTab': { input?: { url?: string }; output: { state: StageState; tabs: ChromeTabInfo[] } }
     'stage.closeTab': { input: { tabId: string }; output: { state: StageState; tabs: ChromeTabInfo[] } }
     'stage.navigate': { input: { url: string }; output: { ok: true } }

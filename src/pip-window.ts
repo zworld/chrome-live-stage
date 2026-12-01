@@ -132,10 +132,12 @@ export function renderPipHtml(mcpPort: number): string {
   }
   .pip-inner:hover .top-drag { opacity: 1; }
   .chip {
-    font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
-    background: rgba(15, 23, 42, 0.85); color: #e2e8f0; border: 1px solid rgba(255,255,255,0.14);
-    backdrop-filter: blur(8px);
+    font-size: 10px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+    background: rgba(15, 23, 42, 0.88); color: #e2e8f0; border: 1px solid rgba(255,255,255,0.16);
+    backdrop-filter: blur(8px); cursor: pointer; max-width: 260px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
+  .chip:hover { background: rgba(59, 130, 246, 0.85); color: #fff; border-color: rgba(147,197,253,0.7); }
   .stage {
     position: relative; max-width: 100%; max-height: 100%;
     display: inline-flex; align-items: center; justify-content: center;
@@ -208,7 +210,7 @@ export function renderPipHtml(mcpPort: number): string {
 <div id="shell" class="pip-shell">
   <div class="pip-inner">
     <div class="top-drag">
-      <span id="tabChip" class="chip">Chrome Live Stage</span>
+      <button id="tabChip" class="chip" title="点击跳转到 Chrome 中正在操作的标签页">↗ Chrome Live Stage</button>
     </div>
     <div id="stage" class="stage">
       <img id="frameImg" style="display:none" />
@@ -223,18 +225,20 @@ export function renderPipHtml(mcpPort: number): string {
     <div class="pill">
       <span id="dot" class="dot"></span>
       <span id="pillText" class="pill-text">待命中</span>
+      <button id="btnJump" class="pbtn" title="点击跳转到真实 Chrome 中正在操作的标签页">↗ 跳转</button>
       <button id="btnAction" class="pbtn">✋ 接管</button>
     </div>
   </div>
 </div>
 <script>
-const ws = new WebSocket('ws://127.0.0.1:${mcpPort}/pip');
+let ws = null;
 const shell = document.getElementById('shell');
 const frameImg = document.getElementById('frameImg');
 const empty = document.getElementById('empty');
 const tabChip = document.getElementById('tabChip');
 const dot = document.getElementById('dot');
 const pillText = document.getElementById('pillText');
+const btnJump = document.getElementById('btnJump');
 const btnAction = document.getElementById('btnAction');
 const aiBox = document.getElementById('aiBox');
 const aiDot = document.getElementById('aiDot');
@@ -247,62 +251,83 @@ let hideTimer = null;
 let composing = false;
 
 function send(msg) {
-  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 
-ws.onmessage = (ev) => {
-  const m = JSON.parse(ev.data);
-  if (m.type === 'frame') {
-    frameImg.src = 'data:image/jpeg;base64,' + m.frame.data;
-    frameImg.style.display = 'block';
-    empty.style.display = 'none';
-    state.viewportWidth = m.frame.width;
-    state.viewportHeight = m.frame.height;
-  } else if (m.type === 'state') {
-    state = m.state;
-    tabChip.textContent = (state.activeTitle || 'Chrome Live Stage').slice(0, 28);
-    shell.classList.toggle('ai-busy', Boolean(state.aiBusy) && !state.aiPaused);
-    shell.classList.toggle('paused', Boolean(state.aiPaused));
-    if (state.humanRequestReason) {
-      dot.className = 'dot paused';
-      pillText.textContent = '✋ ' + state.humanRequestReason;
-      btnAction.className = 'pbtn resume';
-      btnAction.textContent = '✅ 交还 AI';
-    } else if (state.aiPaused) {
-      dot.className = 'dot paused';
-      pillText.textContent = '人工接管中 · 可直接点击操作';
-      btnAction.className = 'pbtn warn';
-      btnAction.textContent = '▶ 恢复 AI';
-    } else if (state.aiBusy) {
-      dot.className = 'dot busy';
-      pillText.textContent = state.aiStatusText || 'AI 操作中…';
-      btnAction.className = 'pbtn';
-      btnAction.textContent = '✋ 接管';
-    } else {
-      dot.className = 'dot';
-      pillText.textContent = state.connected ? '实时同步中 · 点击可操作' : '未连接 Chrome';
-      btnAction.className = 'pbtn';
-      btnAction.textContent = '✋ 接管';
-    }
-  } else if (m.type === 'aiCursor') {
-    const r = frameImg.getBoundingClientRect();
-    if (!r.width || !r.height) return;
-    const sx = r.width / Math.max(1, m.cursor.width);
-    const sy = r.height / Math.max(1, m.cursor.height);
-    aiDot.style.left = (m.cursor.x * sx) + 'px';
-    aiDot.style.top = (m.cursor.y * sy) + 'px';
-    aiDotLbl.textContent = '🤖 ' + m.cursor.label;
-    aiDot.classList.add('show');
-    if (m.cursor.box) {
-      aiBox.style.left = (m.cursor.box.x * sx) + 'px';
-      aiBox.style.top = (m.cursor.box.y * sy) + 'px';
-      aiBox.style.width = (m.cursor.box.width * sx) + 'px';
-      aiBox.style.height = (m.cursor.box.height * sy) + 'px';
-      aiBox.classList.add('show');
-    }
-    clearTimeout(hideTimer);
-    hideTimer = setTimeout(() => { aiDot.classList.remove('show'); aiBox.classList.remove('show'); }, 2200);
+function connectWs() {
+  try {
+    ws = new WebSocket('ws://127.0.0.1:${mcpPort}/pip');
+  } catch {
+    setTimeout(connectWs, 1200);
+    return;
   }
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'frame') {
+      frameImg.src = 'data:image/jpeg;base64,' + m.frame.data;
+      frameImg.style.display = 'block';
+      empty.style.display = 'none';
+      state.viewportWidth = m.frame.width;
+      state.viewportHeight = m.frame.height;
+    } else if (m.type === 'state') {
+      state = m.state;
+      tabChip.textContent = '↗ ' + (state.activeTitle || 'Chrome Live Stage').slice(0, 26);
+      shell.classList.toggle('ai-busy', Boolean(state.aiBusy) && !state.aiPaused);
+      shell.classList.toggle('paused', Boolean(state.aiPaused));
+      if (state.humanRequestReason) {
+        dot.className = 'dot paused';
+        pillText.textContent = '✋ ' + state.humanRequestReason;
+        btnAction.className = 'pbtn resume';
+        btnAction.textContent = '✅ 交还 AI';
+      } else if (state.aiPaused) {
+        dot.className = 'dot paused';
+        pillText.textContent = '人工接管中 · 可直接点击操作';
+        btnAction.className = 'pbtn warn';
+        btnAction.textContent = '▶ 恢复 AI';
+      } else if (state.aiBusy) {
+        dot.className = 'dot busy';
+        pillText.textContent = state.aiStatusText || 'AI 操作中…';
+        btnAction.className = 'pbtn';
+        btnAction.textContent = '✋ 接管';
+      } else {
+        dot.className = 'dot';
+        pillText.textContent = state.connected ? '实时同步中 · 点击可操作' : '未连接 Chrome';
+        btnAction.className = 'pbtn';
+        btnAction.textContent = '✋ 接管';
+      }
+    } else if (m.type === 'aiCursor') {
+      const r = frameImg.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      const sx = r.width / Math.max(1, m.cursor.width);
+      const sy = r.height / Math.max(1, m.cursor.height);
+      aiDot.style.left = (m.cursor.x * sx) + 'px';
+      aiDot.style.top = (m.cursor.y * sy) + 'px';
+      aiDotLbl.textContent = '🤖 ' + m.cursor.label;
+      aiDot.classList.add('show');
+      if (m.cursor.box) {
+        aiBox.style.left = (m.cursor.box.x * sx) + 'px';
+        aiBox.style.top = (m.cursor.box.y * sy) + 'px';
+        aiBox.style.width = (m.cursor.box.width * sx) + 'px';
+        aiBox.style.height = (m.cursor.box.height * sy) + 'px';
+        aiBox.classList.add('show');
+      }
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => { aiDot.classList.remove('show'); aiBox.classList.remove('show'); }, 2200);
+    }
+  };
+  ws.onclose = () => {
+    setTimeout(connectWs, 1200);
+  };
+}
+connectWs();
+
+btnJump.onclick = (e) => {
+  e.stopPropagation();
+  send({ type: 'focusTab' });
+};
+tabChip.onclick = (e) => {
+  e.stopPropagation();
+  send({ type: 'focusTab' });
 };
 
 btnAction.onclick = (e) => {
