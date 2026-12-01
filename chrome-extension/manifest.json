@@ -3,7 +3,7 @@
   "name": "Chrome Live Stage Bridge (for Orca)",
   "version": "0.3.0",
   "description": "免重启直连你的主 Chrome 登录态到 Orca Chrome Live Stage 小屏与 MCP 服务。",
-  "permissions": ["debugger", "tabs", "activeTab", "alarms", "storage"],
+  "permissions": ["debugger", "tabs", "tabGroups", "activeTab", "alarms", "storage"],
   "host_permissions": ["http://127.0.0.1/*", "<all_urls>"],
   "background": {
     "service_worker": "background.js"

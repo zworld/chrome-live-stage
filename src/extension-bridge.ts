@@ -136,6 +136,11 @@ export class ChromeExtensionBridge {
     await this.request({ action: 'focusTab', tabId })
   }
 
+  async setTabGroup(tabIds: string[], mode: 'active' | 'handoff' | 'clear'): Promise<void> {
+    if (!this.connected || tabIds.length === 0) return
+    await this.request({ action: 'setTabGroup', tabIds, mode }, 4000).catch(() => {})
+  }
+
   async detachTab(): Promise<void> {
     if (!this.connected) return
     await this.request({ action: 'detachTab' }).catch(() => {})

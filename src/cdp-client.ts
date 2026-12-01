@@ -195,6 +195,10 @@ export async function launchDebugChrome(options: {
   throw new Error(`已尝试启动 Chrome，但在 10 秒内未检测到 127.0.0.1:${options.port} 响应`)
 }
 
+export function stripOrcaTitlePrefix(title: string): string {
+  return title.replace(/^(?:✦\s*\[Orca\]\s*|✋\s*\[Orca\]\s*)+/, '')
+}
+
 export class CdpPageClient {
   private ws: WebSocket | null = null
   private nextCmdId = 1
@@ -561,6 +565,70 @@ export class CdpPageClient {
 
   async reload(): Promise<void> {
     await this.send('Page.reload')
+  }
+
+  async setTabVisualMarker(mode: 'active' | 'handoff' | 'clear'): Promise<void> {
+    if (!this.isAttached) return
+    const expr = `(() => {
+      const MODE = ${JSON.stringify(mode)};
+      const PREFIX_RE = /^(?:✦\\s*\\[Orca\\]\\s*|✋\\s*\\[Orca\\]\\s*)+/;
+      const FRAME_ID = '__orca_ai_stage_frame__';
+      const w = window;
+      const strip = (s) => String(s || '').replace(PREFIX_RE, '');
+
+      if (w.__orcaTitleObs) {
+        try { w.__orcaTitleObs.disconnect(); } catch {}
+        w.__orcaTitleObs = null;
+      }
+
+      if (MODE === 'clear') {
+        const clean = strip(document.title);
+        if (document.title !== clean) document.title = clean;
+        const el = document.getElementById(FRAME_ID);
+        if (el) el.remove();
+        w.__orcaMarkerMode = null;
+        return true;
+      }
+
+      const prefix = MODE === 'handoff' ? '✋ [Orca] ' : '✦ [Orca] ';
+      w.__orcaMarkerMode = MODE;
+      const applyTitle = () => {
+        const cur = document.title || '';
+        const clean = strip(cur);
+        const want = prefix + (clean || location.hostname || 'Tab');
+        if (cur !== want) document.title = want;
+      };
+      applyTitle();
+
+      const titleNode = document.querySelector('title') || document.head;
+      if (titleNode && typeof MutationObserver !== 'undefined') {
+        const obs = new MutationObserver(() => {
+          if (w.__orcaMarkerMode) applyTitle();
+        });
+        obs.observe(titleNode, { subtree: true, childList: true, characterData: true });
+        w.__orcaTitleObs = obs;
+      }
+
+      let frame = document.getElementById(FRAME_ID);
+      if (!frame && document.documentElement) {
+        frame = document.createElement('div');
+        frame.id = FRAME_ID;
+        frame.style.position = 'fixed';
+        frame.style.inset = '0';
+        frame.style.pointerEvents = 'none';
+        frame.style.zIndex = '2147483647';
+        frame.style.transition = 'box-shadow 0.25s ease';
+        document.documentElement.appendChild(frame);
+      }
+      if (frame) {
+        frame.style.boxShadow =
+          MODE === 'handoff'
+            ? 'inset 0 0 0 3px rgba(245, 158, 11, 0.92), inset 0 0 22px rgba(245, 158, 11, 0.32)'
+            : 'inset 0 0 0 3px rgba(59, 130, 246, 0.88), inset 0 0 22px rgba(56, 189, 248, 0.28)';
+      }
+      return true;
+    })()`
+    await this.evalJs(expr).catch(() => {})
   }
 
   async dispatchMouse(input: {

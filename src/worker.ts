@@ -9,7 +9,8 @@ import {
   CdpPageClient,
   discoverChromeEndpoint,
   launchDebugChrome,
-  probeCdpPort
+  probeCdpPort,
+  stripOrcaTitlePrefix
 } from './cdp-client'
 import { ChromeExtensionBridge } from './extension-bridge'
 import { LocalMcpBridge, type McpRichContentResult, type McpToolDef } from './mcp-server'
@@ -415,7 +416,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   function pushTabs(list: ChromeTabInfo[]): void {
-    const validIds = new Set(list.map((t) => t.id))
+    const cleaned = list.map((t) => ({ ...t, title: stripOrcaTitlePrefix(t.title) }))
+    tabs = cleaned
+    const validIds = new Set(cleaned.map((t) => t.id))
     state.operatedTabIds = state.operatedTabIds.filter((id) => validIds.has(id))
     for (const cachedId of tabFrames.keys()) {
       if (!validIds.has(cachedId)) {
@@ -423,9 +426,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         lastThumbPushAt.delete(cachedId)
       }
     }
-    const payload = { tabs: list, activeTabId: state.activeTabId, operatedTabIds: [...state.operatedTabIds] }
+    const payload = { tabs: cleaned, activeTabId: state.activeTabId, operatedTabIds: [...state.operatedTabIds] }
     orca.panels.post('stage.tabs', payload)
     broadcastPip({ type: 'tabs', ...payload })
+  }
+
+  async function syncChromeTabMarkers(): Promise<void> {
+    if (state.operatedTabIds.length === 0) return
+    const mode: 'active' | 'handoff' = state.humanRequestReason || state.aiPaused ? 'handoff' : 'active'
+    if (cdp.isAttached) {
+      await cdp.setTabVisualMarker(mode).catch(() => {})
+    }
+    if (state.cdpSource === 'extension' && extBridge.connected) {
+      await extBridge.setTabGroup(state.operatedTabIds, mode).catch(() => {})
+    }
   }
 
   function markOperatedTab(tabId: string | null | undefined): void {
@@ -470,7 +484,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   async function releaseOperatedTab(tabId?: string, closeAll = false): Promise<StageState> {
     if (closeAll || !tabId) {
+      const prevIds = [...state.operatedTabIds]
       cancelAutoClose()
+      if (cdp.isAttached) {
+        await cdp.setTabVisualMarker('clear').catch(() => {})
+      }
+      if (state.cdpSource === 'extension' && extBridge.connected && prevIds.length > 0) {
+        await extBridge.setTabGroup(prevIds, 'clear').catch(() => {})
+      }
       state.operatedTabIds = []
       state.activeTabId = null
       state.activeUrl = ''
@@ -487,10 +508,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       pushTabs(tabs)
       pushState()
-      recordAction('system', '已关闭 AI 小窗', '操作完成，真实 Chrome 标签页保持打开')
+      recordAction('system', '已关闭 AI 小窗', '操作完成，真实 Chrome 标签页保持打开并已清除标记')
       return { ...state, operatedTabIds: [] }
     }
 
+    if (state.activeTabId === tabId && cdp.isAttached) {
+      await cdp.setTabVisualMarker('clear').catch(() => {})
+    }
+    if (state.cdpSource === 'extension' && extBridge.connected) {
+      await extBridge.setTabGroup([tabId], 'clear').catch(() => {})
+    }
     state.operatedTabIds = state.operatedTabIds.filter((id) => id !== tabId)
     tabFrames.delete(tabId)
     lastThumbPushAt.delete(tabId)
@@ -669,9 +696,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     },
     onNavigation: (url, title) => {
       state.activeUrl = url
-      if (title) state.activeTitle = title
+      if (title) state.activeTitle = stripOrcaTitlePrefix(title)
       pushState()
       void refreshTabs()
+      if (state.operatedTabIds.length > 0) {
+        setTimeout(() => void syncChromeTabMarkers(), 450)
+      }
       if (state.overlayEnabled) {
         setTimeout(() => void syncOverlayIfEnabled(), 600)
       }
@@ -789,13 +819,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     await cdp.attachToTab(target, state.streamPreset)
     state.activeTabId = target.id
     state.activeUrl = target.url
-    state.activeTitle = target.title
+    state.activeTitle = stripOrcaTitlePrefix(target.title)
     state.streaming = cdp.isStreaming
     state.viewportWidth = cdp.viewport.width
     state.viewportHeight = cdp.viewport.height
     state.lastError = null
     pushTabs(list)
     pushState()
+    void syncChromeTabMarkers()
     void refreshTabs()
     if (state.overlayEnabled) {
       void syncOverlayIfEnabled()
@@ -961,6 +992,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       fn({ resumedByUser: true, ...(note ? { note } : {}) })
     }
     pushState()
+    void syncChromeTabMarkers()
     recordAction('user', '交还给 AI', note || '已完成人工操作，AI 可继续执行')
   }
 
@@ -1263,6 +1295,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         state.humanRequestReason = reason
         state.aiStatusText = `等待协助: ${reason}`
         pushState()
+        void syncChromeTabMarkers()
         recordAction('ai', '请求人工协助', reason)
         void orca.host
           .call('notifications.show', {
@@ -1339,6 +1372,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             if (!state.aiPaused) state.humanRequestReason = null
             state.aiStatusText = state.aiPaused ? '人工接管中' : '待命中'
             pushState()
+            void syncChromeTabMarkers()
           } else if (m.type === 'resolveHuman') {
             resolvePendingHuman('在悬浮小窗点击交还给 AI')
           } else if (m.type === 'focusTab') {
@@ -1817,6 +1851,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   activeCleanup = async () => {
     shuttingDown = true
     cancelAutoClose()
+    if (cdp.isAttached) {
+      await cdp.setTabVisualMarker('clear').catch(() => {})
+    }
+    if (state.cdpSource === 'extension' && extBridge.connected && state.operatedTabIds.length > 0) {
+      await extBridge.setTabGroup(state.operatedTabIds, 'clear').catch(() => {})
+    }
     if (pendingHumanResolver) {
       pendingHumanResolver({ resumedByUser: false, note: 'worker deactivated' })
       pendingHumanResolver = null

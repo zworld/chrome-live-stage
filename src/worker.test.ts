@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import net from 'node:net'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
+import { stripOrcaTitlePrefix } from './cdp-client'
 import { ChromeExtensionBridge } from './extension-bridge'
 import { LocalMcpBridge } from './mcp-server'
 import { renderPipHtml } from './pip-window'
@@ -176,6 +177,13 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
 
     bridge.close()
     assert.equal(bridge.connected, false)
+  })
+
+  test('stripOrcaTitlePrefix cleanly removes AI and handoff markers', () => {
+    assert.equal(stripOrcaTitlePrefix('✦ [Orca] Google'), 'Google')
+    assert.equal(stripOrcaTitlePrefix('✋ [Orca] 百度一下'), '百度一下')
+    assert.equal(stripOrcaTitlePrefix('✦ [Orca] ✦ [Orca] GitHub'), 'GitHub')
+    assert.equal(stripOrcaTitlePrefix('普通标题'), '普通标题')
   })
 
   test('renderPipHtml embeds native drag, multi-tab rail/wall, auto-reconnect, jump-to-tab, and takeover controls', () => {

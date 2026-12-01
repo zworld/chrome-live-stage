@@ -191,6 +191,42 @@ async function handleRequest(msg) {
       }
       return reply(true, { ok: true, tabId: String(num) });
     }
+    if (action === 'setTabGroup') {
+      const mode = String(msg.mode || 'active');
+      const rawIds = Array.isArray(msg.tabIds) ? msg.tabIds : msg.tabId ? [msg.tabId] : [];
+      const tabIds = rawIds.map((x) => Number(x)).filter((n) => Number.isFinite(n));
+      if (!chrome.tabs.group || !chrome.tabGroups) {
+        return reply(true, { ok: false, unsupported: true });
+      }
+      if (mode === 'clear') {
+        if (tabIds.length > 0) {
+          await chrome.tabs.ungroup(tabIds).catch(() => {});
+        }
+        return reply(true, { ok: true, mode: 'clear' });
+      }
+      if (tabIds.length > 0) {
+        // Group tabs by window so chrome.tabs.group never throws across windows
+        const byWin = new Map();
+        for (const id of tabIds) {
+          const t = await chrome.tabs.get(id).catch(() => null);
+          if (!t || typeof t.windowId !== 'number') continue;
+          if (!byWin.has(t.windowId)) byWin.set(t.windowId, []);
+          byWin.get(t.windowId).push(id);
+        }
+        for (const [, winTabIds] of byWin) {
+          const groupId = await chrome.tabs.group({ tabIds: winTabIds }).catch(() => null);
+          if (typeof groupId === 'number') {
+            await chrome.tabGroups
+              .update(groupId, {
+                title: mode === 'handoff' ? '✋ Orca 待协助' : '✦ Orca AI',
+                color: mode === 'handoff' ? 'orange' : 'blue'
+              })
+              .catch(() => {});
+          }
+        }
+      }
+      return reply(true, { ok: true, mode });
+    }
     if (action === 'detachTab') {
       if (attachedTabId !== null) {
         await chrome.debugger.detach({ tabId: attachedTabId }).catch(() => {});
