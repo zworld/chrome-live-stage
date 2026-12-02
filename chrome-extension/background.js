@@ -33,51 +33,71 @@ function makeClientId() {
   return `ext_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+let sessionRestored = false;
+let sessionRestorePromise = null;
+
 function persistSessionState() {
   if (!chrome.storage?.session) return;
-  try {
-    chrome.storage.session
-      .set({
-        [SESSION_KEY]: {
-          focusedWindowId,
-          lastFocusedAt,
-          lastActiveAt,
-          attachedTabId,
-          groupedByOrcaTabs: [...groupedByOrcaTabs],
-          orcaGroupByWindow: [...orcaGroupByWindow.entries()]
-        }
-      })
-      .catch?.(() => {});
-  } catch {
-    // ignore
+  const doWrite = () => {
+    try {
+      chrome.storage.session
+        .set({
+          [SESSION_KEY]: {
+            focusedWindowId,
+            lastFocusedAt,
+            lastActiveAt,
+            attachedTabId,
+            groupedByOrcaTabs: [...groupedByOrcaTabs],
+            orcaGroupByWindow: [...orcaGroupByWindow.entries()]
+          }
+        })
+        .catch?.(() => {});
+    } catch {
+      // ignore
+    }
+  };
+  if (sessionRestored) {
+    doWrite();
+  } else if (sessionRestorePromise) {
+    sessionRestorePromise.then(doWrite, doWrite);
   }
 }
 
-async function restoreSessionState() {
-  if (!chrome.storage?.session) return;
-  try {
-    const res = await chrome.storage.session.get([SESSION_KEY]);
-    const s = res?.[SESSION_KEY];
-    if (!s || typeof s !== 'object') return;
-    if (typeof s.focusedWindowId === 'number') focusedWindowId = s.focusedWindowId;
-    if (typeof s.lastFocusedAt === 'number' && s.lastFocusedAt > lastFocusedAt) lastFocusedAt = s.lastFocusedAt;
-    if (typeof s.lastActiveAt === 'number' && s.lastActiveAt > lastActiveAt) lastActiveAt = s.lastActiveAt;
-    if (typeof s.attachedTabId === 'number') attachedTabId = s.attachedTabId;
-    if (Array.isArray(s.groupedByOrcaTabs)) {
-      for (const id of s.groupedByOrcaTabs) {
-        if (typeof id === 'number') groupedByOrcaTabs.add(id);
-      }
+function restoreSessionState() {
+  if (sessionRestorePromise) return sessionRestorePromise;
+  sessionRestorePromise = (async () => {
+    if (!chrome.storage?.session) {
+      sessionRestored = true;
+      return;
     }
-    if (Array.isArray(s.orcaGroupByWindow)) {
-      for (const pair of s.orcaGroupByWindow) {
-        if (Array.isArray(pair) && typeof pair[0] === 'number' && typeof pair[1] === 'number') {
-          orcaGroupByWindow.set(pair[0], pair[1]);
+    try {
+      const res = await chrome.storage.session.get([SESSION_KEY]);
+      const s = res?.[SESSION_KEY];
+      if (s && typeof s === 'object') {
+        if (focusedWindowId === null && typeof s.focusedWindowId === 'number') focusedWindowId = s.focusedWindowId;
+        if (typeof s.lastFocusedAt === 'number' && s.lastFocusedAt > lastFocusedAt) lastFocusedAt = s.lastFocusedAt;
+        if (typeof s.lastActiveAt === 'number' && s.lastActiveAt > lastActiveAt) lastActiveAt = s.lastActiveAt;
+        if (attachedTabId === null && typeof s.attachedTabId === 'number') attachedTabId = s.attachedTabId;
+        if (Array.isArray(s.groupedByOrcaTabs)) {
+          for (const id of s.groupedByOrcaTabs) {
+            if (typeof id === 'number') groupedByOrcaTabs.add(id);
+          }
+        }
+        if (Array.isArray(s.orcaGroupByWindow)) {
+          for (const pair of s.orcaGroupByWindow) {
+            if (Array.isArray(pair) && typeof pair[0] === 'number' && typeof pair[1] === 'number' && !orcaGroupByWindow.has(pair[0])) {
+              orcaGroupByWindow.set(pair[0], pair[1]);
+            }
+          }
         }
       }
+    } catch {
+      // ignore
+    } finally {
+      sessionRestored = true;
     }
-  } catch {
-    // ignore
-  }
+  })();
+  return sessionRestorePromise;
 }
 
 async function ensureClientId() {
@@ -380,13 +400,34 @@ async function attachTab(tabIdNum) {
   }
 }
 
-async function applyTabGroupInternal(tabIds, mode) {
+const ALLOWED_GROUP_COLORS = new Set(['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange']);
+
+function isOrcaGroupTitle(title) {
+  const t = String(title || '').trim();
+  return t.startsWith('✦ ') || t.startsWith('✋ ');
+}
+
+async function applyTabGroupInternal(tabIds, mode, groupMeta) {
   if (!chrome.tabs.group || !chrome.tabGroups) {
     return { ok: false, unsupported: true };
   }
   if (mode === 'clear') {
-    const toUngroup = tabIds.filter((id) => groupedByOrcaTabs.has(id));
-    for (const id of toUngroup) groupedByOrcaTabs.delete(id);
+    const toUngroup = [];
+    for (const id of tabIds) {
+      if (groupedByOrcaTabs.has(id)) {
+        groupedByOrcaTabs.delete(id);
+        toUngroup.push(id);
+        continue;
+      }
+      // Recover after SW restart: also ungroup tabs still sitting inside an Orca-owned (✦ / ✋) Tab Group.
+      const t = await chrome.tabs.get(id).catch(() => null);
+      if (t && typeof t.groupId === 'number' && t.groupId !== -1) {
+        const g = await chrome.tabGroups.get(t.groupId).catch(() => null);
+        if (g && isOrcaGroupTitle(g.title)) {
+          toUngroup.push(id);
+        }
+      }
+    }
     if (toUngroup.length > 0) {
       await chrome.tabs.ungroup(toUngroup).catch(() => {});
     }
@@ -395,12 +436,31 @@ async function applyTabGroupInternal(tabIds, mode) {
     return { ok: true, mode: 'clear' };
   }
   if (tabIds.length > 0) {
+    const desiredTitle =
+      (groupMeta && typeof groupMeta.title === 'string' && groupMeta.title.trim()) ||
+      (mode === 'handoff' ? '✋ Orca 待协助' : '✦ Orca AI');
+    const desiredColor =
+      mode === 'handoff'
+        ? 'orange'
+        : groupMeta && typeof groupMeta.color === 'string' && ALLOWED_GROUP_COLORS.has(groupMeta.color)
+          ? groupMeta.color
+          : 'blue';
+
     const byWin = new Map();
     for (const id of tabIds) {
       const t = await chrome.tabs.get(id).catch(() => null);
       if (!t || typeof t.windowId !== 'number') continue;
-      const existingOrcaGroup = orcaGroupByWindow.get(t.windowId);
-      if (typeof t.groupId === 'number' && t.groupId !== -1 && t.groupId !== existingOrcaGroup) continue;
+      let existingOrcaGroup = orcaGroupByWindow.get(t.windowId);
+      // Respect user's own Tab Groups: only group ungrouped tabs or tabs already in an Orca group
+      if (typeof t.groupId === 'number' && t.groupId !== -1 && t.groupId !== existingOrcaGroup) {
+        const g = await chrome.tabGroups.get(t.groupId).catch(() => null);
+        if (g && isOrcaGroupTitle(g.title)) {
+          existingOrcaGroup = t.groupId;
+          orcaGroupByWindow.set(t.windowId, t.groupId);
+        } else {
+          continue;
+        }
+      }
       if (!byWin.has(t.windowId)) byWin.set(t.windowId, []);
       byWin.get(t.windowId).push(id);
     }
@@ -413,6 +473,14 @@ async function applyTabGroupInternal(tabIds, mode) {
           groupId = undefined;
         }
       }
+      // Avoid creating duplicate identical Orca pills in the same window after SW restart
+      if (typeof groupId !== 'number' && chrome.tabGroups.query) {
+        const winGroups = await chrome.tabGroups.query({ windowId: winId }).catch(() => []);
+        const reusable = winGroups.find((g) => g.title === desiredTitle || g.title === '✦ Orca AI');
+        if (reusable && typeof reusable.id === 'number') {
+          groupId = reusable.id;
+        }
+      }
       const resolvedGroupId =
         typeof groupId === 'number'
           ? await chrome.tabs.group({ groupId, tabIds: winTabIds }).catch(() => null)
@@ -422,8 +490,8 @@ async function applyTabGroupInternal(tabIds, mode) {
         for (const id of winTabIds) groupedByOrcaTabs.add(id);
         await chrome.tabGroups
           .update(resolvedGroupId, {
-            title: mode === 'handoff' ? '✋ Orca 待协助' : '✦ Orca AI',
-            color: mode === 'handoff' ? 'orange' : 'blue'
+            title: desiredTitle,
+            color: desiredColor
           })
           .catch(() => {});
       }
@@ -684,9 +752,10 @@ async function handleRequest(msg) {
       const mode = String(msg.mode || 'active');
       const rawIds = Array.isArray(msg.tabIds) ? msg.tabIds : msg.tabId ? [msg.tabId] : [];
       const tabIds = rawIds.map((x) => Number(x)).filter((n) => Number.isFinite(n));
+      const groupMeta = { title: msg.groupTitle, color: msg.groupColor };
       const [markerRes, groupRes] = await Promise.all([
         applyTabMarkerInternal(tabIds, mode),
-        applyTabGroupInternal(tabIds, mode)
+        applyTabGroupInternal(tabIds, mode, groupMeta)
       ]);
       return reply(true, { ok: Boolean(markerRes.ok), marker: markerRes, group: groupRes });
     }
@@ -694,7 +763,7 @@ async function handleRequest(msg) {
       const mode = String(msg.mode || 'active');
       const rawIds = Array.isArray(msg.tabIds) ? msg.tabIds : msg.tabId ? [msg.tabId] : [];
       const tabIds = rawIds.map((x) => Number(x)).filter((n) => Number.isFinite(n));
-      return reply(true, await applyTabGroupInternal(tabIds, mode));
+      return reply(true, await applyTabGroupInternal(tabIds, mode, { title: msg.groupTitle, color: msg.groupColor }));
     }
     if (action === 'setTabMarker') {
       const mode = String(msg.mode || 'active');

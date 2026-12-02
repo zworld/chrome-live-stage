@@ -545,6 +545,7 @@ let hideTimer = null;
 let toastTimer = null;
 let composing = false;
 let lastRenderedTabId = null;
+let renderEpoch = 0;
 let lastLayoutKey = '';
 let cachedAvailW = 0;
 let cachedAvailH = 0;
@@ -700,18 +701,21 @@ function patchCards(container, list, isWall) {
         clearTimeout(clickTimer);
         clickTimer = setTimeout(() => {
           clickTimer = null;
+          renderEpoch += 1;
+          state.activeTabId = id;
           const cached = thumbs.get(id);
           if (cached) {
             frameImg.src = 'data:image/jpeg;base64,' + cached;
-            frameImg.style.display = 'block';
-            empty.style.display = 'none';
-            layoutStageBox();
+            showImgFrame();
+            lastRenderedTabId = id;
+            layoutStageBox(true);
           } else {
-            frameImg.style.display = 'none';
+            hideAllFrames();
             frameImg.removeAttribute('src');
+            lastRenderedTabId = null;
             empty.textContent = '正在加载标签页画面…';
             empty.style.display = 'block';
-            layoutStageBox();
+            layoutStageBox(true);
           }
           send({ type: 'attachTab', tabId: id });
           if (wallOpen) { wallOpen = false; renderMultiTabUi(); }
@@ -794,6 +798,7 @@ function showImgFrame() {
 }
 
 function hideAllFrames() {
+  renderEpoch += 1;
   hasVisibleFrame = false;
   frameCanvas.style.display = 'none';
   frameImg.style.display = 'none';
@@ -822,13 +827,18 @@ function paintBinaryFrame(buf) {
     if (meta.tabId && state.activeTabId && meta.tabId !== state.activeTabId) {
       return;
     }
+    const epoch = ++renderEpoch;
     state.viewportWidth = meta.width || state.viewportWidth;
     state.viewportHeight = meta.height || state.viewportHeight;
     const tid = meta.tabId || state.activeTabId;
-    if (tid) lastRenderedTabId = tid;
 
     if (typeof createImageBitmap === 'function' && frameCtx) {
       createImageBitmap(blob).then((bmp) => {
+        // Drop stale decoded bitmaps if tab switched or frames were hidden while decoding!
+        if (epoch !== renderEpoch || (meta.tabId && state.activeTabId && meta.tabId !== state.activeTabId)) {
+          bmp.close();
+          return;
+        }
         if (frameCanvas.width !== bmp.width || frameCanvas.height !== bmp.height) {
           frameCanvas.width = bmp.width;
           frameCanvas.height = bmp.height;
@@ -837,6 +847,7 @@ function paintBinaryFrame(buf) {
         lastNatW = bmp.width || meta.width || 1280;
         lastNatH = bmp.height || meta.height || 800;
         bmp.close();
+        if (tid) lastRenderedTabId = tid;
         showCanvasFrame();
         layoutStageBox(false);
       }).catch(() => {});
@@ -844,14 +855,18 @@ function paintBinaryFrame(buf) {
       const objUrl = URL.createObjectURL(blob);
       frameImg.onload = () => {
         URL.revokeObjectURL(objUrl);
+        if (epoch !== renderEpoch || (meta.tabId && state.activeTabId && meta.tabId !== state.activeTabId)) {
+          return;
+        }
         if (frameImg.naturalWidth && frameImg.naturalHeight) {
           lastNatW = frameImg.naturalWidth;
           lastNatH = frameImg.naturalHeight;
         }
+        if (tid) lastRenderedTabId = tid;
+        showImgFrame();
         layoutStageBox(false);
       };
       frameImg.src = objUrl;
-      showImgFrame();
     }
   });
 }
@@ -869,6 +884,7 @@ function paintFrame(f) {
       renderMultiTabUi();
       return;
     }
+    renderEpoch += 1;
     frameImg.src = 'data:image/jpeg;base64,' + cur.data;
     showImgFrame();
     state.viewportWidth = cur.width;

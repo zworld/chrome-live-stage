@@ -794,6 +794,7 @@ export class CdpPageClient {
     text?: string
     windowsVirtualKeyCode?: number
     modifiers?: number
+    commands?: string[]
   }): Promise<void> {
     await this.send('Input.dispatchKeyEvent', {
       type: input.type,
@@ -801,7 +802,8 @@ export class CdpPageClient {
       code: input.code,
       text: input.text,
       windowsVirtualKeyCode: input.windowsVirtualKeyCode,
-      modifiers: input.modifiers || 0
+      modifiers: input.modifiers || 0,
+      ...(input.commands && input.commands.length > 0 ? { commands: input.commands } : {})
     })
   }
 
@@ -829,12 +831,25 @@ export class CdpPageClient {
       vk: key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0
     }
     const resolvedKey = key === 'Return' ? 'Enter' : key === 'Space' ? ' ' : key
+
+    // On macOS, Chromium requires explicit CDP editing commands for Cmd+A/C/X/Z shortcuts.
+    let commands: string[] | undefined
+    if (process.platform === 'darwin' && (modifiers & 4) !== 0) {
+      const lower = key.toLowerCase()
+      const shift = (modifiers & 8) !== 0
+      if (lower === 'a') commands = ['selectAll']
+      else if (lower === 'c') commands = ['copy']
+      else if (lower === 'x') commands = ['cut']
+      else if (lower === 'z') commands = [shift ? 'redo' : 'undo']
+    }
+
     await this.dispatchKey({
       type: 'keyDown',
       key: resolvedKey,
       code: info.code,
       windowsVirtualKeyCode: info.vk,
       modifiers,
+      commands,
       text: modifiers ? undefined : info.text
     })
     await this.dispatchKey({
@@ -878,83 +893,99 @@ export class CdpPageClient {
       let idx = 1;
       const seen = new Set();
 
-      const clearOldRefs = (root) => {
+      // 1. Thoroughly clear stale data-orca-ref across all roots (even past element limit) using TreeWalker
+      const clearAllRefs = (root, depth) => {
+        if (!root || depth > 4) return;
         try {
           root.querySelectorAll('[data-orca-ref]').forEach((el) => el.removeAttribute('data-orca-ref'));
         } catch {}
+        const doc = root.ownerDocument || root;
+        if (!doc?.createTreeWalker) return;
+        const tw = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        let cur = tw.nextNode();
+        while (cur) {
+          if (cur.shadowRoot) clearAllRefs(cur.shadowRoot, depth + 1);
+          if (cur.tagName === 'IFRAME') {
+            try { if (cur.contentDocument) clearAllRefs(cur.contentDocument, depth + 1); } catch {}
+          }
+          cur = tw.nextNode();
+        }
       };
+      clearAllRefs(document, 0);
 
+      // 2. Fast C++ querySelectorAll(interactiveSel) per root + TreeWalker only for shadowRoot/iframe descent
       const walkRoot = (root, offX, offY, depth) => {
         if (!root || depth > 4 || elements.length >= ${limit}) return;
-        clearOldRefs(root);
-        let nodes = [];
+        let interactive = [];
         try {
-          nodes = Array.from(root.querySelectorAll('*'));
-        } catch {
-          return;
-        }
-        for (const el of nodes) {
+          interactive = Array.from(root.querySelectorAll(interactiveSel));
+        } catch {}
+        for (const el of interactive) {
           if (elements.length >= ${limit}) break;
-          if (!seen.has(el) && typeof el.matches === 'function' && el.matches(interactiveSel)) {
-            seen.add(el);
-            const rect = el.getBoundingClientRect();
-            if (rect.width >= 4 && rect.height >= 4) {
-              const left = rect.left + offX;
-              const top = rect.top + offY;
-              const right = left + rect.width;
-              const bottom = top + rect.height;
-              if (bottom >= 0 && top <= vh && right >= 0 && left <= vw) {
-                const win = el.ownerDocument?.defaultView || window;
-                const style = win.getComputedStyle(el);
-                if (style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) !== 0) {
-                  const ref = '@e' + (idx++);
-                  try { el.setAttribute('data-orca-ref', ref); } catch {}
-                  const label = (
-                    el.getAttribute('aria-label') ||
-                    el.getAttribute('placeholder') ||
-                    el.getAttribute('title') ||
-                    (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim() ||
-                    el.getAttribute('name') ||
-                    ''
-                  ).slice(0, 80);
-                  const tag = el.tagName.toLowerCase();
-                  const role = el.getAttribute('role') || tag;
-                  const item = {
-                    ref,
-                    tag,
-                    role,
-                    name: label || tag,
-                    x: Math.round(left + rect.width / 2),
-                    y: Math.round(top + rect.height / 2),
-                    width: Math.round(rect.width),
-                    height: Math.round(rect.height)
-                  };
-                  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
-                    item.type = el.getAttribute('type') || tag;
-                    if (item.type !== 'password') item.value = String(el.value || '').slice(0, 80);
-                  }
-                  if (tag === 'a' && el.getAttribute('href')) {
-                    item.href = String(el.getAttribute('href')).slice(0, 120);
-                  }
-                  elements.push(item);
-                }
-              }
-            }
+          if (seen.has(el)) continue;
+          seen.add(el);
+          const rect = el.getBoundingClientRect();
+          if (rect.width < 4 || rect.height < 4) continue;
+          const left = rect.left + offX;
+          const top = rect.top + offY;
+          const right = left + rect.width;
+          const bottom = top + rect.height;
+          if (bottom < 0 || top > vh || right < 0 || left > vw) continue;
+          const win = el.ownerDocument?.defaultView || window;
+          const style = win.getComputedStyle(el);
+          if (style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0) continue;
+          const ref = '@e' + (idx++);
+          try { el.setAttribute('data-orca-ref', ref); } catch {}
+          const label = (
+            el.getAttribute('aria-label') ||
+            el.getAttribute('placeholder') ||
+            el.getAttribute('title') ||
+            (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim() ||
+            el.getAttribute('name') ||
+            ''
+          ).slice(0, 80);
+          const tag = el.tagName.toLowerCase();
+          const role = el.getAttribute('role') || tag;
+          const item = {
+            ref,
+            tag,
+            role,
+            name: label || tag,
+            x: Math.round(left + rect.width / 2),
+            y: Math.round(top + rect.height / 2),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height)
+          };
+          if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+            item.type = el.getAttribute('type') || tag;
+            if (item.type !== 'password') item.value = String(el.value || '').slice(0, 80);
           }
-          if (el.shadowRoot) {
-            walkRoot(el.shadowRoot, offX, offY, depth + 1);
+          if (tag === 'a' && el.getAttribute('href')) {
+            item.href = String(el.getAttribute('href')).slice(0, 120);
           }
-          if (el.tagName === 'IFRAME') {
+          elements.push(item);
+        }
+        if (elements.length >= ${limit}) return;
+        const doc = root.ownerDocument || root;
+        if (!doc?.createTreeWalker) return;
+        const tw = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        let cur = tw.nextNode();
+        while (cur && elements.length < ${limit}) {
+          if (cur.shadowRoot) {
+            walkRoot(cur.shadowRoot, offX, offY, depth + 1);
+          }
+          if (cur.tagName === 'IFRAME') {
             try {
-              const childDoc = el.contentDocument;
+              const childDoc = cur.contentDocument;
               if (childDoc) {
-                const fr = el.getBoundingClientRect();
+                const fr = cur.getBoundingClientRect();
                 if (fr.width >= 8 && fr.height >= 8) {
                   walkRoot(childDoc, offX + fr.left, offY + fr.top, depth + 1);
                 }
               }
             } catch {}
           }
+          cur = tw.nextNode();
         }
       };
 
@@ -999,60 +1030,71 @@ export class CdpPageClient {
     if (typeof target.x === 'number' && typeof target.y === 'number') {
       return { x: target.x, y: target.y, label: `(${Math.round(target.x)}, ${Math.round(target.y)})` }
     }
+    const buildResolveScript = (cssSelector: string, suffixLabel: string) => `(() => {
+      const sel = ${JSON.stringify(cssSelector)};
+      const findInRoot = (root, iframeChain, depth) => {
+        if (!root || depth > 4) return null;
+        try {
+          const direct = root.querySelector(sel);
+          if (direct) return { el: direct, iframeChain };
+        } catch {}
+        const doc = root.ownerDocument || root;
+        if (!doc?.createTreeWalker) return null;
+        const tw = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        let cur = tw.nextNode();
+        while (cur) {
+          if (cur.shadowRoot) {
+            const hit = findInRoot(cur.shadowRoot, iframeChain, depth + 1);
+            if (hit) return hit;
+          }
+          if (cur.tagName === 'IFRAME') {
+            try {
+              if (cur.contentDocument) {
+                const hit = findInRoot(cur.contentDocument, iframeChain.concat(cur), depth + 1);
+                if (hit) return hit;
+              }
+            } catch {}
+          }
+          cur = tw.nextNode();
+        }
+        return null;
+      };
+      const hit = findInRoot(document, [], 0);
+      if (!hit) return null;
+      const { el, iframeChain } = hit;
+      // Scroll element into view FIRST, then recompute ALL enclosing iframe rects + element rect!
+      try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
+      let offX = 0, offY = 0;
+      for (const ifr of iframeChain) {
+        const fr = ifr.getBoundingClientRect();
+        offX += fr.left;
+        offY += fr.top;
+      }
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) return null;
+      const left = r.left + offX;
+      const top = r.top + offY;
+      const txt = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.tagName).trim().slice(0, 40);
+      const isPassword = el.tagName === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'password';
+      return {
+        x: Math.round(left + r.width / 2),
+        y: Math.round(top + r.height / 2),
+        label: (txt || el.tagName.toLowerCase()) + ${JSON.stringify(suffixLabel)},
+        isPassword,
+        box: { x: Math.round(left), y: Math.round(top), width: Math.round(r.width), height: Math.round(r.height) }
+      };
+    })()`
+
     if (target.ref) {
       const normalized = target.ref.startsWith('@') ? target.ref : `@${target.ref}`
-      // Re-resolve live coordinates (supports Shadow DOM & same-origin iframes + scrollIntoView).
+      const escapedRef = normalized.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
       const live = await this.evalJs<{
         x: number
         y: number
         label: string
         isPassword: boolean
         box: { x: number; y: number; width: number; height: number }
-      } | null>(`(() => {
-        const refVal = ${JSON.stringify(normalized)};
-        const findInRoot = (root, offX, offY, depth) => {
-          if (!root || depth > 4) return null;
-          try {
-            const direct = root.querySelector('[data-orca-ref="' + refVal.replace(/"/g, '\\\\"') + '"]');
-            if (direct) return { el: direct, offX, offY };
-          } catch {}
-          let all = [];
-          try { all = Array.from(root.querySelectorAll('*')); } catch { return null; }
-          for (const el of all) {
-            if (el.shadowRoot) {
-              const hit = findInRoot(el.shadowRoot, offX, offY, depth + 1);
-              if (hit) return hit;
-            }
-            if (el.tagName === 'IFRAME') {
-              try {
-                if (el.contentDocument) {
-                  const fr = el.getBoundingClientRect();
-                  const hit = findInRoot(el.contentDocument, offX + fr.left, offY + fr.top, depth + 1);
-                  if (hit) return hit;
-                }
-              } catch {}
-            }
-          }
-          return null;
-        };
-        const hit = findInRoot(document, 0, 0, 0);
-        if (!hit) return null;
-        const { el, offX, offY } = hit;
-        try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
-        const r = el.getBoundingClientRect();
-        if (r.width < 2 || r.height < 2) return null;
-        const left = r.left + offX;
-        const top = r.top + offY;
-        const txt = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.tagName).trim().slice(0, 40);
-        const isPassword = el.tagName === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'password';
-        return {
-          x: Math.round(left + r.width / 2),
-          y: Math.round(top + r.height / 2),
-          label: (txt || el.tagName.toLowerCase()) + ' (' + refVal + ')',
-          isPassword,
-          box: { x: Math.round(left), y: Math.round(top), width: Math.round(r.width), height: Math.round(r.height) }
-        };
-      })()`).catch(() => null)
+      } | null>(buildResolveScript(`[data-orca-ref="${escapedRef}"]`, ` (${normalized})`)).catch(() => null)
 
       if (live) return live
 
@@ -1081,50 +1123,7 @@ export class CdpPageClient {
         label: string
         isPassword: boolean
         box: { x: number; y: number; width: number; height: number }
-      } | null>(`(() => {
-        const sel = ${JSON.stringify(target.selector)};
-        const findInRoot = (root, offX, offY, depth) => {
-          if (!root || depth > 4) return null;
-          try {
-            const direct = root.querySelector(sel);
-            if (direct) return { el: direct, offX, offY };
-          } catch {}
-          let all = [];
-          try { all = Array.from(root.querySelectorAll('*')); } catch { return null; }
-          for (const el of all) {
-            if (el.shadowRoot) {
-              const hit = findInRoot(el.shadowRoot, offX, offY, depth + 1);
-              if (hit) return hit;
-            }
-            if (el.tagName === 'IFRAME') {
-              try {
-                if (el.contentDocument) {
-                  const fr = el.getBoundingClientRect();
-                  const hit = findInRoot(el.contentDocument, offX + fr.left, offY + fr.top, depth + 1);
-                  if (hit) return hit;
-                }
-              } catch {}
-            }
-          }
-          return null;
-        };
-        const hit = findInRoot(document, 0, 0, 0);
-        if (!hit) return null;
-        const { el, offX, offY } = hit;
-        try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
-        const r = el.getBoundingClientRect();
-        const left = r.left + offX;
-        const top = r.top + offY;
-        const txt = (el.getAttribute('aria-label') || el.innerText || el.tagName).trim().slice(0, 40);
-        const isPassword = el.tagName === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'password';
-        return {
-          x: Math.round(left + r.width / 2),
-          y: Math.round(top + r.height / 2),
-          label: txt,
-          isPassword,
-          box: { x: Math.round(left), y: Math.round(top), width: Math.round(r.width), height: Math.round(r.height) }
-        };
-      })()`)
+      } | null>(buildResolveScript(target.selector, ''))
       if (!found) throw new Error(`未匹配到选择器: ${target.selector}`)
       return found
     }
@@ -1247,7 +1246,11 @@ export class CdpPageClient {
       return
     }
 
-    if (method === 'Page.domContentEventFired' || method === 'Page.loadEventFired') {
+    if (
+      method === 'Page.domContentEventFired' ||
+      method === 'Page.loadEventFired' ||
+      method === 'Page.navigatedWithinDocument'
+    ) {
       for (const fn of [...this.navSettleWaiters]) {
         try {
           fn()
@@ -1255,7 +1258,11 @@ export class CdpPageClient {
           // ignore
         }
       }
-      this.callbacks.onPageLoaded?.()
+      if (method === 'Page.navigatedWithinDocument' && typeof p.url === 'string' && p.url) {
+        this.callbacks.onNavigation(p.url, '')
+      } else {
+        this.callbacks.onPageLoaded?.()
+      }
       if (this.streaming) {
         this.scheduleBootstrapFrame(120)
       }

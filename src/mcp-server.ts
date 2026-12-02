@@ -110,7 +110,28 @@ export class LocalMcpBridge {
     await this.stop()
     this.port = port
 
+    const allowedHosts = new Set([
+      `127.0.0.1:${this.port}`,
+      `localhost:${this.port}`,
+      `[::1]:${this.port}`
+    ])
+    const allowedHttpOrigins = new Set([
+      `http://127.0.0.1:${this.port}`,
+      `http://localhost:${this.port}`
+    ])
+
     const server = http.createServer(async (req, res) => {
+      // DNS Rebinding protection: enforce loopback Host header on all routes.
+      const host = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : ''
+      if (!allowedHosts.has(host)) {
+        return sendJson(res, 403, { error: 'Forbidden: invalid Host header' })
+      }
+      // Cross-origin CSRF protection: reject any browser cross-origin Origin header.
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : ''
+      if (origin && !allowedHttpOrigins.has(origin)) {
+        return sendJson(res, 403, { error: 'Forbidden: cross-origin request denied' })
+      }
+
       const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${this.port}`)
 
       if ((req.method === 'GET' || req.method === 'HEAD') && reqUrl.pathname === '/health') {
@@ -147,6 +168,16 @@ export class LocalMcpBridge {
       }
 
       if (req.method === 'POST' && reqUrl.pathname === '/mcp') {
+        // Reject non-JSON Content-Type (blocks CORS Simple Request CSRF such as text/plain).
+        const contentType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'].toLowerCase() : ''
+        if (!contentType.includes('application/json')) {
+          return sendJson(res, 415, {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: 'Unsupported Media Type: Content-Type must be application/json' }
+          })
+        }
+
         let payload: JsonRpcRequest
         try {
           payload = (await readJsonBody(req)) as JsonRpcRequest
@@ -171,6 +202,12 @@ export class LocalMcpBridge {
     })
 
     server.on('upgrade', (req, socket) => {
+      const host = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : ''
+      if (!allowedHosts.has(host)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+        socket.destroy()
+        return
+      }
       const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${this.port}`)
       const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : ''
 
@@ -187,9 +224,8 @@ export class LocalMcpBridge {
       }
       if (reqUrl.pathname === '/pip' && this.handlers.onPipSocket) {
         // CSWSH protection: require local PiP origin AND per-session random token.
-        const allowedOrigins = new Set([`http://127.0.0.1:${this.port}`, `http://localhost:${this.port}`])
         const token = reqUrl.searchParams.get('token') || ''
-        if (!allowedOrigins.has(origin) || !safeEqualStrings(token, this.pipToken)) {
+        if (!allowedHttpOrigins.has(origin) || !safeEqualStrings(token, this.pipToken)) {
           socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
           socket.destroy()
           return

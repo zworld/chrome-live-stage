@@ -214,13 +214,18 @@ export class ChromeExtensionBridge {
     return this.getActiveInternal()?.hasScripting ?? false
   }
 
+  private publicInfo(c: InternalClient): ExtensionClientInfo {
+    c.needsRefresh = computeClientNeedsRefresh(c, this.callbacks.expectedExtVersion)
+    return toPublicInfo(c, this.callbacks.expectedExtVersion)
+  }
+
   getActiveClient(): ExtensionClientInfo | null {
     const active = this.getActiveInternal()
-    return active ? toPublicInfo(active, this.callbacks.expectedExtVersion) : null
+    return active ? this.publicInfo(active) : null
   }
 
   listClients(): ExtensionClientInfo[] {
-    return this.getOpenClients().map((c) => toPublicInfo(c, this.callbacks.expectedExtVersion))
+    return this.getOpenClients().map((c) => this.publicInfo(c))
   }
 
   getConnectedProfileSummaries(): ConnectedProfileSummary[] {
@@ -244,7 +249,7 @@ export class ChromeExtensionBridge {
     for (const c of this.getOpenClients()) {
       if (c.connId === connOrClientId || c.id === connOrClientId || c.clientId === connOrClientId) {
         this.activeConnId = c.connId
-        return toPublicInfo(c, this.callbacks.expectedExtVersion)
+        return this.publicInfo(c)
       }
     }
     return null
@@ -259,7 +264,7 @@ export class ChromeExtensionBridge {
     if (hint.gaiaId) c.gaiaId = hint.gaiaId
     c.id = c.profileDir || c.gaiaId || c.email || c.clientId || c.connId
     this.deduplicateSameProfileClient(c)
-    return toPublicInfo(c, this.callbacks.expectedExtVersion)
+    return this.publicInfo(c)
   }
 
   findClientByProfile(query: string, localProfiles?: ChromeProfileInfo[]): ExtensionClientInfo | null {
@@ -276,7 +281,7 @@ export class ChromeExtensionBridge {
           (matchedLocal.gaiaId && c.gaiaId && c.gaiaId === matchedLocal.gaiaId) ||
           (matchedLocal.email && c.email && c.email.toLowerCase() === matchedLocal.email.toLowerCase())
       )
-      if (byLocal) return toPublicInfo(byLocal)
+      if (byLocal) return this.publicInfo(byLocal)
     }
 
     const exact = open.find((c) => {
@@ -285,7 +290,7 @@ export class ChromeExtensionBridge {
         .map((x) => x.toLowerCase())
       return fields.includes(q)
     })
-    if (exact) return toPublicInfo(exact)
+    if (exact) return this.publicInfo(exact)
 
     const partial = open.filter((c) => {
       const fields = [c.profileDir, c.profileName, c.email]
@@ -293,7 +298,7 @@ export class ChromeExtensionBridge {
         .map((x) => x.toLowerCase())
       return fields.some((f) => f.includes(q))
     })
-    if (partial.length === 1) return toPublicInfo(partial[0])
+    if (partial.length === 1) return this.publicInfo(partial[0])
 
     return null
   }
@@ -328,7 +333,7 @@ export class ChromeExtensionBridge {
       )
       if (byWinId) {
         this.activeConnId = byWinId.connId
-        return toPublicInfo(byWinId)
+        return this.publicInfo(byWinId)
       }
 
       if (isMatchableWebUrl(front.activeTabUrl)) {
@@ -338,12 +343,12 @@ export class ChromeExtensionBridge {
         )
         if (byActiveTabUrl) {
           this.activeConnId = byActiveTabUrl.connId
-          return toPublicInfo(byActiveTabUrl)
+          return this.publicInfo(byActiveTabUrl)
         }
         const byAnyTabUrl = pool.filter((c) => c.tabs.some((t) => normalizeUrlForMatch(t.url) === wantUrl))
         if (byAnyTabUrl.length === 1) {
           this.activeConnId = byAnyTabUrl[0].connId
-          return toPublicInfo(byAnyTabUrl[0])
+          return this.publicInfo(byAnyTabUrl[0])
         }
       }
     }
@@ -353,7 +358,7 @@ export class ChromeExtensionBridge {
     if (focusedClients.length > 0) {
       const bestFocused = this.pickMostRecentClient(focusedClients)
       this.activeConnId = bestFocused.connId
-      return toPublicInfo(bestFocused)
+      return this.publicInfo(bestFocused)
     }
 
     // 4. Most recently focused window reported by chrome.windows.onFocusChanged
@@ -361,7 +366,7 @@ export class ChromeExtensionBridge {
     if (withFocusTime.length > 0) {
       const mostRecentlyFocused = [...withFocusTime].sort((a, b) => b.lastFocusedAt - a.lastFocusedAt)[0]
       this.activeConnId = mostRecentlyFocused.connId
-      return toPublicInfo(mostRecentlyFocused)
+      return this.publicInfo(mostRecentlyFocused)
     }
 
     // 5. Chrome Local State last_used / highest active_time
@@ -382,14 +387,14 @@ export class ChromeExtensionBridge {
         })
         const chosen = matchedLocalClients[0].client
         this.activeConnId = chosen.connId
-        return toPublicInfo(chosen)
+        return this.publicInfo(chosen)
       }
     }
 
     // 6. Fallback to most recently active / connected client
     const fallback = this.pickMostRecentClient(pool)
     this.activeConnId = fallback.connId
-    return toPublicInfo(fallback)
+    return this.publicInfo(fallback)
   }
 
   waitForClient(
@@ -398,7 +403,7 @@ export class ChromeExtensionBridge {
   ): Promise<ExtensionClientInfo | null> {
     for (const c of this.getOpenClients()) {
       if (c.helloReceived) {
-        const snap = toPublicInfo(c)
+        const snap = this.publicInfo(c)
         if (predicate(snap)) return Promise.resolve(snap)
       }
     }
@@ -421,7 +426,7 @@ export class ChromeExtensionBridge {
 
   private notifyWaiters(client: InternalClient): void {
     if (this.waiters.size === 0) return
-    const snap = toPublicInfo(client)
+    const snap = this.publicInfo(client)
     for (const w of [...this.waiters]) {
       try {
         if (w.predicate(snap)) {
@@ -588,7 +593,7 @@ export class ChromeExtensionBridge {
           this.activeConnId = client.connId
         }
 
-        const publicInfo = toPublicInfo(client, this.callbacks.expectedExtVersion)
+        const publicInfo = this.publicInfo(client)
         this.notifyWaiters(client)
         this.callbacks.onConnected({
           browserVersion: client.browserVersion,
@@ -603,7 +608,7 @@ export class ChromeExtensionBridge {
         client.customLabel = typeof msg.label === 'string' ? msg.label.trim().slice(0, 32) : ''
         this.applyProfileMetadata(client, { customLabel: client.customLabel })
         this.deduplicateSameProfileClient(client)
-        this.callbacks.onClientFocusChanged?.(toPublicInfo(client, this.callbacks.expectedExtVersion))
+        this.callbacks.onClientFocusChanged?.(this.publicInfo(client))
         return
       }
       if (type === 'focus_changed') {
@@ -612,7 +617,7 @@ export class ChromeExtensionBridge {
           client.lastFocusedAt = Date.now()
         }
         client.lastActiveAt = Math.max(client.lastActiveAt, Date.now())
-        this.callbacks.onClientFocusChanged?.(toPublicInfo(client))
+        this.callbacks.onClientFocusChanged?.(this.publicInfo(client))
         return
       }
       if (type === 'reply') {
@@ -641,7 +646,7 @@ export class ChromeExtensionBridge {
           client.windowIds = derived
         }
         if (this.activeConnId === client.connId) {
-          this.callbacks.onTabsChanged(client.tabs, toPublicInfo(client))
+          this.callbacks.onTabsChanged(client.tabs, this.publicInfo(client))
         }
         return
       }
@@ -649,7 +654,7 @@ export class ChromeExtensionBridge {
         this.activeConnId = client.connId
         client.lastFocusedAt = Date.now()
         client.lastActiveAt = client.lastFocusedAt
-        this.callbacks.onFocusTab(msg.tabId, toPublicInfo(client))
+        this.callbacks.onFocusTab(msg.tabId, this.publicInfo(client))
         return
       }
       if (type === 'detached') {
@@ -668,7 +673,7 @@ export class ChromeExtensionBridge {
       }
       existing.pending.clear()
 
-      const disconnectedSnap = toPublicInfo(existing)
+      const disconnectedSnap = this.publicInfo(existing)
       const wasActive = this.activeConnId === connId
       const remaining = this.getOpenClients()
 
@@ -676,7 +681,7 @@ export class ChromeExtensionBridge {
         if (remaining.length > 0) {
           const next = this.pickMostRecentClient(remaining)
           this.activeConnId = next.connId
-          this.callbacks.onClientDisconnected?.(disconnectedSnap, toPublicInfo(next))
+          this.callbacks.onClientDisconnected?.(disconnectedSnap, this.publicInfo(next))
         } else {
           this.activeConnId = null
           this.callbacks.onClientDisconnected?.(disconnectedSnap, null)
@@ -684,7 +689,7 @@ export class ChromeExtensionBridge {
         }
       } else {
         const activeNow = this.getActiveInternal()
-        this.callbacks.onClientDisconnected?.(disconnectedSnap, activeNow ? toPublicInfo(activeNow) : null)
+        this.callbacks.onClientDisconnected?.(disconnectedSnap, activeNow ? this.publicInfo(activeNow) : null)
       }
     })
   }
@@ -731,6 +736,7 @@ export class ChromeExtensionBridge {
         if (Array.isArray(res.tabs)) c.tabs = res.tabs
         this.applyWindowsMetadata(c, res.windows)
         this.applyProfileMetadata(c, res.profile)
+        c.needsRefresh = computeClientNeedsRefresh(c, this.callbacks.expectedExtVersion)
       })
     )
     return this.listClients()
@@ -762,25 +768,40 @@ export class ChromeExtensionBridge {
     await this.request({ action: 'focusTab', tabId })
   }
 
-  async syncTabUi(tabIds: string[], mode: 'active' | 'handoff' | 'clear'): Promise<boolean> {
+  async syncTabUi(
+    tabIds: string[],
+    mode: 'active' | 'handoff' | 'clear',
+    groupMeta?: { title?: string; color?: string }
+  ): Promise<boolean> {
     if (!this.connected || tabIds.length === 0) return false
     const active = this.getActiveInternal()
     if (active?.supportsSyncTabUi) {
       try {
-        const res = (await this.requestClient<{ ok?: boolean }>(active, { action: 'syncTabUi', tabIds, mode }, 4000))
+        const res = await this.requestClient<{ ok?: boolean }>(
+          active,
+          { action: 'syncTabUi', tabIds, mode, ...(groupMeta ? { groupTitle: groupMeta.title, groupColor: groupMeta.color } : {}) },
+          4000
+        )
         return Boolean(res?.ok)
       } catch {
         return false
       }
     }
     const usedScripting = await this.setTabMarkers(tabIds, mode)
-    await this.setTabGroup(tabIds, mode)
+    await this.setTabGroup(tabIds, mode, groupMeta)
     return usedScripting
   }
 
-  async setTabGroup(tabIds: string[], mode: 'active' | 'handoff' | 'clear'): Promise<void> {
+  async setTabGroup(
+    tabIds: string[],
+    mode: 'active' | 'handoff' | 'clear',
+    groupMeta?: { title?: string; color?: string }
+  ): Promise<void> {
     if (!this.connected || tabIds.length === 0) return
-    await this.request({ action: 'setTabGroup', tabIds, mode }, 4000).catch(() => {})
+    await this.request(
+      { action: 'setTabGroup', tabIds, mode, ...(groupMeta ? { groupTitle: groupMeta.title, groupColor: groupMeta.color } : {}) },
+      4000
+    ).catch(() => {})
   }
 
   async setTabMarkers(tabIds: string[], mode: 'active' | 'handoff' | 'clear'): Promise<boolean> {

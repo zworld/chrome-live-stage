@@ -24,8 +24,11 @@ import {
   type ChromeProfileInfo
 } from './chrome-profiles'
 import { ChromeExtensionBridge, type ExtensionClientInfo } from './extension-bridge'
-import { LocalMcpBridge, type McpRichContentResult, type McpToolDef } from './mcp-server'
+import { LocalMcpBridge, type McpRichContentResult } from './mcp-server'
+import { MCP_TOOLS } from './mcp-tools'
 import { encodeBinaryPipFrame, MacOsPipManager } from './pip-window'
+
+export { MCP_TOOLS }
 import type {
   ActionLogEntry,
   AiCursorPayload,
@@ -107,252 +110,71 @@ export function stepsToPlaywrightScript(name: string, steps: RecordedStep[]): st
   return lines.join('\n')
 }
 
-export const MCP_TOOLS: McpToolDef[] = [
-  {
-    name: 'chrome_status',
-    description:
-      '获取 Chrome Live Stage 连接状态（含主 Chrome 扩展/CDP 模式、当前选中的 Chrome 资料/账号、已连接资料列表、悬浮窗状态）、当前视口、活跃标签页、AI 接管状态与错误计数。',
-    inputSchema: { type: 'object', properties: {} }
-  },
-  {
-    name: 'chrome_list_profiles',
-    description:
-      '列出本机所有 Chrome 资料（含显示名、目录名、Google 账号邮箱、是否上次使用、扩展安装/在线状态与当前选中状态），便于按资料名称或目录切换。',
-    inputSchema: { type: 'object', properties: {} }
-  },
-  {
-    name: 'chrome_connect',
-    description:
-      '连接真实 Chrome：未指定 profile 时自动跟随用户当前正在使用的 Chrome 资料（优先当前前台 Chrome 窗口/最近焦点窗口/上次使用资料），不再自动另开空白未登录 Chrome；指定 profile（如 "Tony"、"Profile 1"、"钟"、"Default" 或邮箱）时稳定落到该资料；传 profile="auto" 恢复自动跟随。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        profile: {
-          type: 'string',
-          description: '可选：Chrome 资料显示名、目录名或邮箱（如 "Tony"、"Profile 1"、"钟"、"Default"）；传 "auto" 恢复自动跟随当前窗口'
-        },
-        port: { type: 'integer' },
-        launchIfMissing: { type: 'boolean' },
-        url: { type: 'string' },
-        isolatedProfile: {
-          type: 'boolean',
-          description: '仅在明确需要独立空白调试资料目录时设为 true，默认 false'
+export function deriveTabGroupMeta(
+  operatedTabs: Array<{ title?: string; url?: string }>,
+  mode: 'active' | 'handoff' | 'clear'
+): { title: string; color: string } {
+  const palette = ['blue', 'purple', 'cyan', 'green', 'pink']
+  const first = operatedTabs[0]
+  let label = ''
+  let hashKey = ''
+
+  if (first?.url) {
+    try {
+      const u = new URL(first.url)
+      const host = u.hostname.replace(/^www\./i, '')
+      hashKey = host || first.url
+      const knownBrands: Array<[RegExp, string]> = [
+        [/^github\.com$/i, 'GitHub'],
+        [/(?:^|\.)google\./i, 'Google'],
+        [/(?:^|\.)baidu\.com$/i, '百度'],
+        [/(?:^|\.)feishu\.cn$|(?:^|\.)larkoffice\.com$/i, '飞书'],
+        [/(?:^|\.)bytedance\.(?:net|com)$/i, 'ByteDance'],
+        [/(?:^|\.)youtube\.com$/i, 'YouTube'],
+        [/(?:^|\.)x\.com$|(?:^|\.)twitter\.com$/i, 'X'],
+        [/(?:^|\.)zhihu\.com$/i, '知乎'],
+        [/(?:^|\.)bilibili\.com$/i, 'B站'],
+        [/(?:^|\.)figma\.com$/i, 'Figma'],
+        [/(?:^|\.)linear\.app$/i, 'Linear'],
+        [/(?:^|\.)notion\.so$/i, 'Notion'],
+        [/(?:^|\.)vercel\.com$/i, 'Vercel']
+      ]
+      for (const [re, brand] of knownBrands) {
+        if (re.test(host)) {
+          label = brand
+          break
         }
       }
-    }
-  },
-  {
-    name: 'chrome_list_tabs',
-    description: '列出当前（或指定 profile）真实 Chrome 中所有可操作的网页标签页。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        profile: { type: 'string', description: '可选：指定 Chrome 资料名、目录名或邮箱' }
+      if (!label && first.title) {
+        const cleanTitle = stripOrcaTitlePrefix(first.title)
+          .split(/\s+[-|·—–]\s+/)[0]
+          ?.trim()
+        if (cleanTitle && cleanTitle !== 'New Tab' && cleanTitle !== 'Untitled' && !/^https?:\/\//i.test(cleanTitle)) {
+          label = cleanTitle.slice(0, 10)
+        }
       }
-    }
-  },
-  {
-    name: 'chrome_switch_tab',
-    description: '切换到指定 tabId 并在 Orca 小屏和悬浮窗实时直播该标签页。',
-    inputSchema: {
-      type: 'object',
-      required: ['tabId'],
-      properties: { tabId: { type: 'string' } }
-    }
-  },
-  {
-    name: 'chrome_new_tab',
-    description: '在当前正在使用的（或指定 profile 的）真实 Chrome 中新建标签页并自动在 Orca 小屏显示。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        url: { type: 'string' },
-        profile: { type: 'string', description: '可选：指定 Chrome 资料名、目录名或邮箱（省略则跟随当前正在使用的 Chrome）' }
+      if (!label && host) {
+        label = host.split('.')[0]?.slice(0, 12) || host.slice(0, 12)
       }
-    }
-  },
-  {
-    name: 'chrome_close_tab',
-    description: '关闭真实 Chrome 中指定（或当前）网页标签页，并同步移除对应小窗；若已无操作中标签页则自动收起悬浮窗。',
-    inputSchema: {
-      type: 'object',
-      properties: { tabId: { type: 'string', description: '可选，要关闭的标签页 ID，默认当前正在操作的标签页' } }
-    }
-  },
-  {
-    name: 'chrome_navigate',
-    description: '让当前或指定 tabId 标签页导航到指定 URL，或执行 back / forward / reload。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        tabId: { type: 'string', description: '可选：先切换到该标签页再执行' },
-        profile: { type: 'string', description: '可选：指定 Chrome 资料名、目录名或邮箱' },
-        url: { type: 'string' },
-        action: { type: 'string', enum: ['goto', 'back', 'forward', 'reload'] }
-      }
-    }
-  },
-  {
-    name: 'chrome_snapshot',
-    description: '读取当前或指定 tabId 页面可视化交互元素清单（@e1, @e2...）与页面文本摘要。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        tabId: { type: 'string' },
-        maxElements: { type: 'integer' }
-      }
-    }
-  },
-  {
-    name: 'chrome_screenshot',
-    description: '截取当前或指定 tabId 真实 Chrome 页面高清 PNG 并作为 MCP image 返回（视觉模型可直接看图）。',
-    inputSchema: {
-      type: 'object',
-      properties: { tabId: { type: 'string' } }
-    }
-  },
-  {
-    name: 'chrome_click',
-    description: '在真实 Chrome 中点击元素（支持 @eN、CSS selector 或 x/y），并在小屏与悬浮窗同步高亮目标框与 AI 光标波纹。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        tabId: { type: 'string' },
-        ref: { type: 'string' },
-        selector: { type: 'string' },
-        x: { type: 'number' },
-        y: { type: 'number' },
-        doubleClick: { type: 'boolean' }
-      }
-    }
-  },
-  {
-    name: 'chrome_type',
-    description: '向指定输入框输入文本（支持中文），可选清空与回车提交，同步高亮目标输入框。',
-    inputSchema: {
-      type: 'object',
-      required: ['text'],
-      properties: {
-        tabId: { type: 'string' },
-        ref: { type: 'string' },
-        selector: { type: 'string' },
-        text: { type: 'string' },
-        clear: { type: 'boolean' },
-        submit: { type: 'boolean' }
-      }
-    }
-  },
-  {
-    name: 'chrome_press_key',
-    description: '在当前焦点按下按键，例如 Enter、Escape、Tab、ArrowDown、Backspace。',
-    inputSchema: {
-      type: 'object',
-      required: ['key'],
-      properties: { key: { type: 'string' } }
-    }
-  },
-  {
-    name: 'chrome_scroll',
-    description: '滚动当前页面（deltaY > 0 向下滚动，deltaY < 0 向上滚动）。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        deltaY: { type: 'number' },
-        deltaX: { type: 'number' }
-      }
-    }
-  },
-  {
-    name: 'chrome_wait',
-    description: '等待页面出现指定文本或 CSS 选择器，或等待固定毫秒数。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        text: { type: 'string' },
-        selector: { type: 'string' },
-        timeoutMs: { type: 'integer' }
-      }
-    }
-  },
-  {
-    name: 'chrome_eval',
-    description: '在当前或指定 tabId 页面上下文执行一段 JavaScript 并返回 JSON 结果。',
-    inputSchema: {
-      type: 'object',
-      required: ['expression'],
-      properties: { tabId: { type: 'string' }, expression: { type: 'string' } }
-    }
-  },
-  {
-    name: 'chrome_set_viewport',
-    description: '切换 Chrome 视口模拟模式（auto / desktop / tablet / mobile iPhone 390x844）。',
-    inputSchema: {
-      type: 'object',
-      required: ['device'],
-      properties: { device: { type: 'string', enum: ['auto', 'desktop', 'tablet', 'mobile'] } }
-    }
-  },
-  {
-    name: 'chrome_inspect_element',
-    description: '检查页面指定坐标 (x, y) 处的元素，返回精确 CSS 选择器、文本、class 和边界框。',
-    inputSchema: {
-      type: 'object',
-      required: ['x', 'y'],
-      properties: { x: { type: 'number' }, y: { type: 'number' } }
-    }
-  },
-  {
-    name: 'chrome_open_pip',
-    description:
-      '打开或关闭 macOS 全局置顶悬浮画中画小窗。AI 开始操作浏览器时小窗会自动弹出并只展示 AI 正在操作的标签页；AI 操作完成后会自动倒计时收起小窗（也可调用 chrome_finish_session 立即关闭小窗，真实 Chrome 标签页保留不关）。',
-    inputSchema: {
-      type: 'object',
-      properties: { open: { type: 'boolean', description: 'true 打开悬浮小窗，false 关闭' } }
-    }
-  },
-  {
-    name: 'chrome_finish_session',
-    description:
-      'AI 完成浏览器操作后立即关闭对应的实时小窗与悬浮 PiP（保留真实 Chrome 标签页不关闭，方便用户继续查看）。不传 tabId 时关闭全部 AI 小窗。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        tabId: { type: 'string', description: '可选，只关闭指定标签页对应的小窗；省略则关闭全部 AI 小窗与悬浮窗' },
-        closeAll: { type: 'boolean', description: 'true 时关闭全部 AI 小窗与悬浮窗' }
-      }
-    }
-  },
-  {
-    name: 'chrome_focus_tab',
-    description: '将真实 Google Chrome 窗口置前并跳转到当前正在操作（或指定 tabId）的浏览器标签页。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        tabId: { type: 'string', description: '可选，要跳转的标签页 ID，默认当前正在操作的标签页' }
-      }
-    }
-  },
-  {
-    name: 'chrome_request_human',
-    description: '遇到登录、扫码、二次验证或验证码时呼叫用户接管：小屏与悬浮窗弹出协助横幅与桌面通知，等待用户完成并点「交还给 AI」后自动继续。',
-    inputSchema: {
-      type: 'object',
-      required: ['reason'],
-      properties: {
-        reason: { type: 'string' },
-        timeoutMs: { type: 'integer' }
-      }
-    }
-  },
-  {
-    name: 'chrome_diagnostics',
-    description: '读取当前标签页最近捕获的 Console 日志/报错以及 Network 4xx/5xx 失败请求（含耗时）。',
-    inputSchema: {
-      type: 'object',
-      properties: { limit: { type: 'integer' } }
+    } catch {
+      // fallback below
     }
   }
-]
+  if (!label && first?.title) {
+    label = stripOrcaTitlePrefix(first.title).slice(0, 10)
+  }
+  if (!label) label = 'Orca'
+  if (!hashKey) hashKey = label
+
+  let h = 0
+  for (let i = 0; i < hashKey.length; i++) {
+    h = (h * 31 + hashKey.charCodeAt(i)) >>> 0
+  }
+  const color = mode === 'handoff' ? 'orange' : palette[h % palette.length]
+  const countSuffix = operatedTabs.length > 1 ? ` · ${operatedTabs.length}` : ''
+  const icon = mode === 'handoff' ? '✋ ' : '✦ '
+  return { title: `${icon}${label}${countSuffix}`, color }
+}
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const settings = await orca.settings.get().catch(() => ({}))
@@ -480,6 +302,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   let pinnedProfile: string | null = null
+  let pipDismissedByUser = false
+  let releaseAllPromise: Promise<StageState> | null = null
   let lastStatusBarKey = ''
 
   const state: StageState = {
@@ -564,11 +388,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     if (state.cdpSource === 'extension' && extBridge.connected) {
+      const operatedObjs = unique
+        .map((id) => tabs.find((x) => x.id === id))
+        .filter((x): x is ChromeTabInfo => Boolean(x))
+      const groupMeta =
+        mode === 'clear'
+          ? undefined
+          : deriveTabGroupMeta(
+              operatedObjs.length > 0
+                ? operatedObjs
+                : [{ title: state.activeTitle, url: state.activeUrl }],
+              mode
+            )
       let usedScripting = false
       if (extBridge.hasScripting) {
-        usedScripting = await extBridge.syncTabUi(unique, mode)
+        usedScripting = await extBridge.syncTabUi(unique, mode, groupMeta)
       } else {
-        await extBridge.setTabGroup(unique, mode).catch(() => {})
+        await extBridge.setTabGroup(unique, mode, groupMeta).catch(() => {})
       }
       if (!usedScripting) {
         if (mode !== 'clear') {
@@ -709,36 +545,46 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   async function releaseOperatedTab(tabId?: string, closeAll = false): Promise<StageState> {
     if (closeAll || !tabId) {
-      const toClear = [...new Set([...state.operatedTabIds, ...markedTabIds])]
-      cancelAutoClose()
-      if (toClear.length > 0) {
-        await applyMarkersToTabs(toClear, 'clear')
+      if (releaseAllPromise) return await releaseAllPromise
+      const task = (async (): Promise<StageState> => {
+        const toClear = [...new Set([...state.operatedTabIds, ...markedTabIds])]
+        cancelAutoClose()
+        pipDismissedByUser = false
+        if (toClear.length > 0) {
+          await applyMarkersToTabs(toClear, 'clear')
+        }
+        state.operatedTabIds = []
+        state.activeTabId = null
+        state.activeUrl = ''
+        state.activeTitle = ''
+        state.streaming = false
+        state.fps = 0
+        state.pipPinned = false
+        pinnedProfile = null
+        state.pinnedProfile = null
+        state.consoleErrorCount = 0
+        state.networkErrorCount = 0
+        consoleLogs = []
+        networkErrors = []
+        overlayElements = []
+        lastFrame = null
+        tabFrames.clear()
+        lastThumbPushAt.clear()
+        cdp.detach()
+        pipManager.close()
+        state.pipOpen = false
+        broadcastPip({ type: 'close' })
+        pushTabs(tabs)
+        pushState()
+        recordAction('system', '已关闭 AI 小窗', '操作完成，已释放调试连接并清除全部标签标记（真实 Chrome 标签页保留）')
+        return { ...state, operatedTabIds: [] }
+      })()
+      releaseAllPromise = task
+      try {
+        return await task
+      } finally {
+        if (releaseAllPromise === task) releaseAllPromise = null
       }
-      state.operatedTabIds = []
-      state.activeTabId = null
-      state.activeUrl = ''
-      state.activeTitle = ''
-      state.streaming = false
-      state.fps = 0
-      state.pipPinned = false
-      pinnedProfile = null
-      state.pinnedProfile = null
-      state.consoleErrorCount = 0
-      state.networkErrorCount = 0
-      consoleLogs = []
-      networkErrors = []
-      overlayElements = []
-      lastFrame = null
-      tabFrames.clear()
-      lastThumbPushAt.clear()
-      cdp.detach()
-      pipManager.close()
-      state.pipOpen = false
-      broadcastPip({ type: 'close' })
-      pushTabs(tabs)
-      pushState()
-      recordAction('system', '已关闭 AI 小窗', '操作完成，已释放调试连接并清除全部标签标记（真实 Chrome 标签页保留）')
-      return { ...state, operatedTabIds: [] }
     }
 
     await applyMarkersToTabs([tabId], 'clear')
@@ -1154,10 +1000,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         (!pinnedProfile && state.operatedTabIds.length === 0 && !state.aiBusy)
 
       if (shouldAdopt) {
-        const hasFocused = extBridge.listClients().some((c) => c.hasFocusedWindow)
+        const skipOsascript = extBridge.clientCount === 1 && Boolean(client.profileDir)
         const [localSnap, frontWindow] = await Promise.all([
           readLocalChromeProfilesAsync({ extensionPath }),
-          detectFrontmostChromeWindow({ skip: hasFocused })
+          detectFrontmostChromeWindow({ skip: skipOsascript })
         ])
         inferLegacyClientProfiles(localSnap.profiles, frontWindow)
         if (!pinnedProfile && state.operatedTabIds.length === 0 && !state.aiBusy && extBridge.clientCount > 1) {
@@ -1424,12 +1270,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       state.lastError = null
       pushState()
       try {
-        const hasFocused = extBridge.listClients().some((c) => c.hasFocusedWindow)
-        const [localSnap, frontWindow] = await Promise.all([
+        const [localSnap] = await Promise.all([
           readLocalChromeProfilesAsync({ extensionPath }),
-          detectFrontmostChromeWindow({ skip: hasFocused }),
           extBridge.connected ? extBridge.refreshFocusStates(700).catch(() => {}) : Promise.resolve()
         ])
+        const skipOsascript =
+          (extBridge.clientCount === 1 && Boolean(extBridge.getActiveClient()?.profileDir)) ||
+          extBridge.listClients().some((c) => c.hasFocusedWindow)
+        const frontWindow = await detectFrontmostChromeWindow({ skip: skipOsascript })
         inferLegacyClientProfiles(localSnap.profiles, frontWindow)
         let matchedClient = extBridge.findClientByProfile(explicitProfile, localSnap.profiles)
         const matchedLocal = matchChromeProfile(explicitProfile, localSnap.profiles)
@@ -1516,11 +1364,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
 
       if (extBridge.connected) {
-        const hasFocused = extBridge.listClients().some((c) => c.hasFocusedWindow)
-        const [frontWindow] = await Promise.all([
-          detectFrontmostChromeWindow({ skip: hasFocused }),
-          extBridge.refreshFocusStates(600).catch(() => {})
-        ])
+        await extBridge.refreshFocusStates(600).catch(() => {})
+        const skipOsascript =
+          (extBridge.clientCount === 1 && Boolean(extBridge.getActiveClient()?.profileDir)) ||
+          extBridge.listClients().some((c) => c.hasFocusedWindow)
+        const frontWindow = await detectFrontmostChromeWindow({ skip: skipOsascript })
         inferLegacyClientProfiles(localSnap.profiles, frontWindow)
         const best = extBridge.selectBestClient({
           frontWindow,
@@ -1685,7 +1533,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     } else {
       markOperatedTab(state.activeTabId)
     }
-    if (!isTestEnv && pipManager.supported && !pipManager.isOpeningOrOpen) {
+    if (!isTestEnv && pipManager.supported && !pipManager.isOpeningOrOpen && !pipDismissedByUser) {
       void togglePipWindow(true, false).catch(() => {})
     }
   }
@@ -1855,12 +1703,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
 
       case 'chrome_list_profiles': {
-        const hasFocused = extBridge.listClients().some((c) => c.hasFocusedWindow)
-        const [localSnap, frontWindow] = await Promise.all([
+        const [localSnap] = await Promise.all([
           readLocalChromeProfilesAsync({ extensionPath }),
-          detectFrontmostChromeWindow({ skip: hasFocused }),
           extBridge.connected ? extBridge.refreshFocusStates(700).catch(() => {}) : Promise.resolve()
         ])
+        const skipOsascript =
+          (extBridge.clientCount === 1 && Boolean(extBridge.getActiveClient()?.profileDir)) ||
+          extBridge.listClients().some((c) => c.hasFocusedWindow)
+        const frontWindow = await detectFrontmostChromeWindow({ skip: skipOsascript })
         inferLegacyClientProfiles(localSnap.profiles, frontWindow)
         syncExtensionProfileState()
         const connectedClients = extBridge.listClients()
@@ -1958,7 +1808,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             tabs = [tab, ...tabs]
           }
           await attachTabById(tab.id)
-          if (!isTestEnv && pipManager.supported && !pipManager.isOpeningOrOpen) {
+          if (!isTestEnv && pipManager.supported && !pipManager.isOpeningOrOpen && !pipDismissedByUser) {
             void togglePipWindow(true, false).catch(() => {})
           }
           return {
@@ -2074,23 +1924,44 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const likelyPassword =
           preRef?.type === 'password' ||
           Boolean(target.selector && /password|passwd|pwd/i.test(target.selector))
-        const safePreview = likelyPassword ? '••••••' : text.slice(0, 24)
-        const detail = `${target.ref || target.selector || '当前焦点'} ← "${safePreview}"`
-        return await runAiAction('输入文本', detail, true, async () => {
+        // Never leak unconfirmed text into aiStatusText or action log before password check!
+        const safeTargetLabel = target.ref || target.selector || '当前焦点'
+        const initialDetail = `${safeTargetLabel} (${text.length} 字符)`
+        return await runAiAction('输入文本', initialDetail, true, async () => {
           await ensureAttachedForAi(optTabId)
           let isPassword = likelyPassword
+          const deepActiveJs = `(() => {
+            let a = document.activeElement;
+            for (let i = 0; i < 6 && a; i++) {
+              if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; }
+              if (a.tagName === 'IFRAME') {
+                try { if (a.contentDocument && a.contentDocument.activeElement) { a = a.contentDocument.activeElement; continue; } } catch {}
+              }
+              break;
+            }
+            return a;
+          })()`
+
           if (target.ref || target.selector) {
             const pt = await cdp.resolveTargetPoint(target)
             if (pt.isPassword) isPassword = true
-            emitAiCursor(pt.x, pt.y, 'type', `输入 "${isPassword ? '••••••' : text.slice(0, 18)}"`, pt.box)
             await cdp.clickAt(pt.x, pt.y, 1)
+            if (!isPassword) {
+              const deepPwd = await cdp
+                .evalJs<boolean>(
+                  `(() => { const a = ${deepActiveJs}; return Boolean(a && a.tagName === 'INPUT' && String(a.getAttribute('type') || '').toLowerCase() === 'password'); })()`
+                )
+                .catch(() => false)
+              if (deepPwd) isPassword = true
+            }
+            emitAiCursor(pt.x, pt.y, 'type', `输入 "${isPassword ? '••••••' : text.slice(0, 18)}"`, pt.box)
           } else {
-            const activePwd = await cdp
+            const deepPwd = await cdp
               .evalJs<boolean>(
-                `Boolean(document.activeElement && document.activeElement.tagName === 'INPUT' && String(document.activeElement.getAttribute('type') || '').toLowerCase() === 'password')`
+                `(() => { const a = ${deepActiveJs}; return Boolean(a && a.tagName === 'INPUT' && String(a.getAttribute('type') || '').toLowerCase() === 'password'); })()`
               )
               .catch(() => false)
-            if (activePwd) isPassword = true
+            if (deepPwd) isPassword = true
             emitAiCursor(
               state.viewportWidth / 2,
               state.viewportHeight / 2,
@@ -2098,34 +1969,37 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               `输入 "${isPassword ? '••••••' : text.slice(0, 18)}"`
             )
           }
+
           if (args.clear) {
-            // React / Vue controlled input + contenteditable compatible clear
+            // Deep Shadow DOM / same-origin iframe + React/Vue controlled input + contenteditable clear
             await cdp.evalJs(`(() => {
-              const a = document.activeElement;
+              const a = ${deepActiveJs};
               if (!a) return;
+              const doc = a.ownerDocument || document;
+              const win = doc.defaultView || window;
               if (a.isContentEditable) {
                 try {
-                  document.execCommand('selectAll', false);
-                  document.execCommand('delete', false);
+                  doc.execCommand('selectAll', false);
+                  doc.execCommand('delete', false);
                 } catch {
                   a.textContent = '';
                 }
-                a.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+                a.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
                 return;
               }
               if (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') {
-                const proto = a.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                const proto = a.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
                 const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
                 if (setter) setter.call(a, '');
                 else a.value = '';
-                a.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
-                a.dispatchEvent(new Event('change', { bubbles: true }));
+                a.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+                a.dispatchEvent(new win.Event('change', { bubbles: true }));
               }
             })()`)
           }
           await cdp.insertText(text)
           if (args.submit) await cdp.pressNamedKey('Enter')
-          return { ok: true, typed: text.length }
+          return { ok: true, typed: text.length, masked: isPassword }
         })
       }
 
@@ -2210,6 +2084,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
       case 'chrome_open_pip': {
         const open = typeof args.open === 'boolean' ? args.open : true
+        if (open) pipDismissedByUser = false
         const next = await togglePipWindow(open, false)
         return { ok: true, pipOpen: next.pipOpen, pipSupported: next.pipSupported }
       }
@@ -2227,6 +2102,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       case 'chrome_request_human': {
         const reason = String(args.reason || '请协助完成当前页面操作（如登录/验证）')
         const timeoutMs = Math.min(300_000, Math.max(5_000, Number(args.timeoutMs || 120_000)))
+        pipDismissedByUser = false
         if (pendingHumanResolver) {
           const prev = pendingHumanResolver
           pendingHumanResolver = null
@@ -2236,6 +2112,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         state.aiPaused = true
         state.humanRequestReason = reason
         state.aiStatusText = `等待协助: ${reason}`
+        if (!isTestEnv && pipManager.supported && !pipManager.isOpeningOrOpen) {
+          void togglePipWindow(true, false).catch(() => {})
+        }
         pushState()
         void syncChromeTabMarkers()
         recordAction('ai', '请求人工协助', reason)
@@ -2346,6 +2225,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             if (!state.aiBusy && !state.humanRequestReason) {
               await releaseOperatedTab(undefined, true)
             } else {
+              pipDismissedByUser = true
               cancelAutoClose()
               state.pipPinned = false
               pipManager.close()

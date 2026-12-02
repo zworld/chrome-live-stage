@@ -234,6 +234,7 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.ok(html.includes('contextmenu'))
     assert.ok(html.includes('focusForInput'))
     assert.ok(html.includes('WS_MAX_FAILS'))
+    assert.ok(html.includes('renderEpoch'))
 
     const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
     const packed = encodeBinaryPipFrame(
@@ -343,6 +344,39 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
       assert.equal(headPip.status, 200)
       const headHealth = await fetch(`http://127.0.0.1:${testPort}/health`, { method: 'HEAD' })
       assert.equal(headHealth.status, 200)
+
+      // HTTP CSRF + DNS Rebinding protection on /mcp & /health
+      const csrfMcp = await fetch(`http://127.0.0.1:${testPort}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.com' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/list' })
+      })
+      assert.equal(csrfMcp.status, 403)
+
+      const plainTextMcp = await fetch(`http://127.0.0.1:${testPort}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list' })
+      })
+      assert.equal(plainTextMcp.status, 415)
+
+      const validMcp = await fetch(`http://127.0.0.1:${testPort}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'ping' })
+      })
+      assert.equal(validMcp.status, 200)
+
+      const dnsRebindHealth = await new Promise<string>((resolve, reject) => {
+        const sock = net.createConnection({ host: '127.0.0.1', port: testPort }, () => {
+          sock.write(`GET /health HTTP/1.1\r\nHost: evil.rebind:${testPort}\r\nConnection: close\r\n\r\n`)
+        })
+        let buf = ''
+        sock.on('data', (c) => (buf += c.toString('utf8')))
+        sock.on('end', () => resolve(buf.split('\r\n')[0] || ''))
+        sock.on('error', reject)
+      })
+      assert.ok(dnsRebindHealth.includes('403 Forbidden'), `expected 403 for DNS rebinding Host, got ${dnsRebindHealth}`)
 
       const rawUpgrade = (reqPath: string, origin: string) =>
         new Promise<string>((resolve, reject) => {
@@ -735,5 +769,26 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.equal(bridge.getConnectedProfileSummaries()[0].needsRefresh, false)
 
     bridge.close()
+  })
+
+  test('deriveTabGroupMeta generates distinct Codex-style site/task titles and colors (and orange for handoff)', () => {
+    const gh = worker.deriveTabGroupMeta([{ title: 'Pull Requests · GitHub', url: 'https://github.com/zworld/chrome-live-stage' }], 'active')
+    const feishu = worker.deriveTabGroupMeta([{ title: '需求评审 - 飞书云文档', url: 'https://bytedance.feishu.cn/docx/abc' }], 'active')
+    const multi = worker.deriveTabGroupMeta(
+      [
+        { title: 'Google', url: 'https://www.google.com/search?q=orca' },
+        { title: 'Example Domain', url: 'https://example.com' }
+      ],
+      'active'
+    )
+    const handoff = worker.deriveTabGroupMeta([{ title: '登录验证', url: 'https://github.com/login' }], 'handoff')
+
+    assert.equal(gh.title, '✦ GitHub')
+    assert.equal(feishu.title, '✦ 飞书')
+    assert.equal(multi.title, '✦ Google · 2')
+    assert.equal(handoff.title, '✋ GitHub')
+    assert.equal(handoff.color, 'orange')
+    assert.notEqual(gh.title, feishu.title)
+    assert.ok(['blue', 'purple', 'cyan', 'green', 'pink'].includes(gh.color))
   })
 })
