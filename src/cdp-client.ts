@@ -42,9 +42,9 @@ export const STREAM_PRESETS: Record<
   StreamPreset,
   { quality: number; maxWidth: number; maxHeight: number; minFrameIntervalMs: number }
 > = {
-  lite: { quality: 42, maxWidth: 680, maxHeight: 480, minFrameIntervalMs: 110 },
-  balanced: { quality: 54, maxWidth: 920, maxHeight: 640, minFrameIntervalMs: 55 },
-  sharp: { quality: 74, maxWidth: 1200, maxHeight: 820, minFrameIntervalMs: 80 }
+  lite: { quality: 42, maxWidth: 680, maxHeight: 480, minFrameIntervalMs: 140 },
+  balanced: { quality: 54, maxWidth: 920, maxHeight: 640, minFrameIntervalMs: 80 },
+  sharp: { quality: 74, maxWidth: 1200, maxHeight: 820, minFrameIntervalMs: 110 }
 }
 
 export const DEVICE_PRESETS: Record<
@@ -274,7 +274,9 @@ export class CdpPageClient {
   private frameTimestamps: number[] = []
   private lastViewport = { width: 1280, height: 800 }
   private requestMeta = new Map<string, { method: string; url: string; startedAt: number }>()
-  private lastSnapshotRefs = new Map<string, SnapshotElement>()
+  private snapshotRefsByTab = new Map<string, Map<string, SnapshotElement>>()
+  private navSettleWaiters = new Set<() => void>()
+  private targetStreamSize: { width: number; height: number } | null = null
   private activeEndpoint: CdpEndpoint | null = null
   private activeTabId: string | null = null
   private extBridge: ChromeExtensionBridge | null = null
@@ -326,7 +328,38 @@ export class CdpPageClient {
   }
 
   getRef(ref: string): SnapshotElement | undefined {
-    return this.lastSnapshotRefs.get(ref.startsWith('@') ? ref : `@${ref}`)
+    const key = this.activeTabId || '__default__'
+    return this.snapshotRefsByTab.get(key)?.get(ref.startsWith('@') ? ref : `@${ref}`)
+  }
+
+  setScreencastTargetSize(width: number, height: number, dpr = 1): void {
+    const scale = Math.min(2, Math.max(1, dpr))
+    const nextW = Math.max(360, Math.round(width * scale))
+    const nextH = Math.max(240, Math.round(height * scale))
+    const prev = this.targetStreamSize
+    this.targetStreamSize = { width: nextW, height: nextH }
+    if (this.streaming && this.isAttached && prev) {
+      const dw = Math.abs(nextW - prev.width) / Math.max(1, prev.width)
+      const dh = Math.abs(nextH - prev.height) / Math.max(1, prev.height)
+      if (dw >= 0.18 || dh >= 0.18) {
+        void this.startScreencast(this.preset).catch(() => {})
+      }
+    }
+  }
+
+  waitForNavigationSettle(timeoutMs = 1500): Promise<void> {
+    return new Promise((resolve) => {
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        this.navSettleWaiters.delete(finish)
+        resolve()
+      }
+      const timer = setTimeout(finish, timeoutMs)
+      this.navSettleWaiters.add(finish)
+    })
   }
 
   setEndpoint(endpoint: CdpEndpoint | null): void {
@@ -394,7 +427,11 @@ export class CdpPageClient {
     }
   }
 
-  async attachToTab(tab: ChromeTabInfo, preset: StreamPreset = this.preset): Promise<void> {
+  async attachToTab(
+    tab: ChromeTabInfo,
+    preset: StreamPreset = this.preset,
+    options?: { startStream?: boolean }
+  ): Promise<void> {
     this.preset = preset
 
     if (this.isUsingExtension && this.extBridge) {
@@ -454,7 +491,9 @@ export class CdpPageClient {
       await this.setDevicePreset(this.devicePreset).catch(() => {})
     }
     await this.refreshViewportMetrics()
-    await this.startScreencast(preset)
+    if (options?.startStream !== false) {
+      await this.startScreencast(preset)
+    }
   }
 
   private resetLocalAttachState(): void {
@@ -558,17 +597,25 @@ export class CdpPageClient {
     this.preset = preset
     if (!this.isAttached) return
     const cfg = STREAM_PRESETS[preset]
-    try {
-      await this.send('Page.stopScreencast')
-    } catch {
-      // ignore if not started
+    if (this.streaming) {
+      try {
+        await this.send('Page.stopScreencast')
+      } catch {
+        // ignore if not started
+      }
     }
+    const maxWidth = this.targetStreamSize
+      ? Math.min(cfg.maxWidth, Math.max(420, this.targetStreamSize.width))
+      : cfg.maxWidth
+    const maxHeight = this.targetStreamSize
+      ? Math.min(cfg.maxHeight, Math.max(280, this.targetStreamSize.height))
+      : cfg.maxHeight
     this.lastFrameAt = 0
     await this.send('Page.startScreencast', {
       format: 'jpeg',
       quality: cfg.quality,
-      maxWidth: cfg.maxWidth,
-      maxHeight: cfg.maxHeight,
+      maxWidth,
+      maxHeight,
       everyNthFrame: 1
     })
     this.streaming = true
@@ -711,6 +758,7 @@ export class CdpPageClient {
     x: number
     y: number
     button?: 'left' | 'right' | 'middle' | 'none'
+    buttons?: number
     clickCount?: number
   }): Promise<void> {
     await this.send('Input.dispatchMouseEvent', {
@@ -718,6 +766,7 @@ export class CdpPageClient {
       x: Math.round(input.x),
       y: Math.round(input.y),
       button: input.button || (input.type === 'mouseMoved' ? 'none' : 'left'),
+      ...(typeof input.buttons === 'number' ? { buttons: input.buttons } : {}),
       clickCount: input.clickCount ?? (input.type === 'mouseMoved' ? 0 : 1)
     })
   }
@@ -756,32 +805,44 @@ export class CdpPageClient {
     })
   }
 
-  async pressNamedKey(key: string): Promise<void> {
+  async pressNamedKey(key: string, modifiers = 0): Promise<void> {
     const map: Record<string, { code: string; vk: number; text?: string }> = {
       Enter: { code: 'Enter', vk: 13, text: '\r' },
       Return: { code: 'Enter', vk: 13, text: '\r' },
       Tab: { code: 'Tab', vk: 9 },
       Escape: { code: 'Escape', vk: 27 },
       Backspace: { code: 'Backspace', vk: 8 },
+      Delete: { code: 'Delete', vk: 46 },
+      Home: { code: 'Home', vk: 36 },
+      End: { code: 'End', vk: 35 },
+      PageUp: { code: 'PageUp', vk: 33 },
+      PageDown: { code: 'PageDown', vk: 34 },
       ArrowDown: { code: 'ArrowDown', vk: 40 },
       ArrowUp: { code: 'ArrowUp', vk: 38 },
       ArrowLeft: { code: 'ArrowLeft', vk: 37 },
       ArrowRight: { code: 'ArrowRight', vk: 39 },
       Space: { code: 'Space', vk: 32, text: ' ' }
     }
-    const info = map[key] || { code: key, vk: key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0 }
+    const isSingleAsciiLetter = key.length === 1 && /^[a-zA-Z]$/.test(key)
+    const info = map[key] || {
+      code: isSingleAsciiLetter ? `Key${key.toUpperCase()}` : key,
+      vk: key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0
+    }
+    const resolvedKey = key === 'Return' ? 'Enter' : key === 'Space' ? ' ' : key
     await this.dispatchKey({
       type: 'keyDown',
-      key: key === 'Return' ? 'Enter' : key === 'Space' ? ' ' : key,
+      key: resolvedKey,
       code: info.code,
       windowsVirtualKeyCode: info.vk,
-      text: info.text
+      modifiers,
+      text: modifiers ? undefined : info.text
     })
     await this.dispatchKey({
       type: 'keyUp',
-      key: key === 'Return' ? 'Enter' : key === 'Space' ? ' ' : key,
+      key: resolvedKey,
       code: info.code,
-      windowsVirtualKeyCode: info.vk
+      windowsVirtualKeyCode: info.vk,
+      modifiers
     })
   }
 
@@ -808,49 +869,96 @@ export class CdpPageClient {
 
   async getPageSnapshot(maxElements = 80): Promise<PageSnapshot> {
     await this.refreshViewportMetrics()
+    const limit = Math.max(10, Math.min(200, maxElements))
     const snapshot = await this.evalJs<PageSnapshot>(`(() => {
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 800;
-      const selector = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="textbox"],[contenteditable="true"],[onclick]';
-      const nodes = Array.from(document.querySelectorAll(selector));
+      const interactiveSel = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="textbox"],[contenteditable="true"],[onclick]';
       const elements = [];
       let idx = 1;
-      for (const el of nodes) {
-        if (elements.length >= ${Math.max(10, Math.min(200, maxElements))}) break;
-        const rect = el.getBoundingClientRect();
-        if (rect.width < 4 || rect.height < 4) continue;
-        if (rect.bottom < 0 || rect.top > vh || rect.right < 0 || rect.left > vw) continue;
-        const style = window.getComputedStyle(el);
-        if (style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0) continue;
-        const label = (
-          el.getAttribute('aria-label') ||
-          el.getAttribute('placeholder') ||
-          el.getAttribute('title') ||
-          (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim() ||
-          el.getAttribute('name') ||
-          ''
-        ).slice(0, 80);
-        const tag = el.tagName.toLowerCase();
-        const role = el.getAttribute('role') || tag;
-        const item = {
-          ref: '@e' + (idx++),
-          tag,
-          role,
-          name: label || tag,
-          x: Math.round(rect.left + rect.width / 2),
-          y: Math.round(rect.top + rect.height / 2),
-          width: Math.round(rect.width),
-          height: Math.round(rect.height)
-        };
-        if (tag === 'input' || tag === 'textarea' || tag === 'select') {
-          item.type = el.getAttribute('type') || tag;
-          if (item.type !== 'password') item.value = String(el.value || '').slice(0, 80);
+      const seen = new Set();
+
+      const clearOldRefs = (root) => {
+        try {
+          root.querySelectorAll('[data-orca-ref]').forEach((el) => el.removeAttribute('data-orca-ref'));
+        } catch {}
+      };
+
+      const walkRoot = (root, offX, offY, depth) => {
+        if (!root || depth > 4 || elements.length >= ${limit}) return;
+        clearOldRefs(root);
+        let nodes = [];
+        try {
+          nodes = Array.from(root.querySelectorAll('*'));
+        } catch {
+          return;
         }
-        if (tag === 'a' && el.getAttribute('href')) {
-          item.href = String(el.getAttribute('href')).slice(0, 120);
+        for (const el of nodes) {
+          if (elements.length >= ${limit}) break;
+          if (!seen.has(el) && typeof el.matches === 'function' && el.matches(interactiveSel)) {
+            seen.add(el);
+            const rect = el.getBoundingClientRect();
+            if (rect.width >= 4 && rect.height >= 4) {
+              const left = rect.left + offX;
+              const top = rect.top + offY;
+              const right = left + rect.width;
+              const bottom = top + rect.height;
+              if (bottom >= 0 && top <= vh && right >= 0 && left <= vw) {
+                const win = el.ownerDocument?.defaultView || window;
+                const style = win.getComputedStyle(el);
+                if (style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) !== 0) {
+                  const ref = '@e' + (idx++);
+                  try { el.setAttribute('data-orca-ref', ref); } catch {}
+                  const label = (
+                    el.getAttribute('aria-label') ||
+                    el.getAttribute('placeholder') ||
+                    el.getAttribute('title') ||
+                    (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim() ||
+                    el.getAttribute('name') ||
+                    ''
+                  ).slice(0, 80);
+                  const tag = el.tagName.toLowerCase();
+                  const role = el.getAttribute('role') || tag;
+                  const item = {
+                    ref,
+                    tag,
+                    role,
+                    name: label || tag,
+                    x: Math.round(left + rect.width / 2),
+                    y: Math.round(top + rect.height / 2),
+                    width: Math.round(rect.width),
+                    height: Math.round(rect.height)
+                  };
+                  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+                    item.type = el.getAttribute('type') || tag;
+                    if (item.type !== 'password') item.value = String(el.value || '').slice(0, 80);
+                  }
+                  if (tag === 'a' && el.getAttribute('href')) {
+                    item.href = String(el.getAttribute('href')).slice(0, 120);
+                  }
+                  elements.push(item);
+                }
+              }
+            }
+          }
+          if (el.shadowRoot) {
+            walkRoot(el.shadowRoot, offX, offY, depth + 1);
+          }
+          if (el.tagName === 'IFRAME') {
+            try {
+              const childDoc = el.contentDocument;
+              if (childDoc) {
+                const fr = el.getBoundingClientRect();
+                if (fr.width >= 8 && fr.height >= 8) {
+                  walkRoot(childDoc, offX + fr.left, offY + fr.top, depth + 1);
+                }
+              }
+            } catch {}
+          }
         }
-        elements.push(item);
-      }
+      };
+
+      walkRoot(document, 0, 0, 0);
       const textPreview = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 1200);
       return {
         url: location.href,
@@ -862,9 +970,15 @@ export class CdpPageClient {
     })()`)
 
     snapshot.title = stripOrcaTitlePrefix(snapshot.title || '')
-    this.lastSnapshotRefs.clear()
+    const tabKey = this.activeTabId || '__default__'
+    const map = new Map<string, SnapshotElement>()
     for (const el of snapshot.elements || []) {
-      this.lastSnapshotRefs.set(el.ref, el)
+      map.set(el.ref, el)
+    }
+    this.snapshotRefsByTab.set(tabKey, map)
+    if (this.snapshotRefsByTab.size > 16) {
+      const oldest = this.snapshotRefsByTab.keys().next().value
+      if (oldest && oldest !== tabKey) this.snapshotRefsByTab.delete(oldest)
     }
     this.lastViewport = snapshot.viewport
     return snapshot
@@ -879,6 +993,7 @@ export class CdpPageClient {
     x: number
     y: number
     label: string
+    isPassword?: boolean
     box?: { x: number; y: number; width: number; height: number }
   }> {
     if (typeof target.x === 'number' && typeof target.y === 'number') {
@@ -886,7 +1001,63 @@ export class CdpPageClient {
     }
     if (target.ref) {
       const normalized = target.ref.startsWith('@') ? target.ref : `@${target.ref}`
-      const found = this.lastSnapshotRefs.get(normalized)
+      // Re-resolve live coordinates (supports Shadow DOM & same-origin iframes + scrollIntoView).
+      const live = await this.evalJs<{
+        x: number
+        y: number
+        label: string
+        isPassword: boolean
+        box: { x: number; y: number; width: number; height: number }
+      } | null>(`(() => {
+        const refVal = ${JSON.stringify(normalized)};
+        const findInRoot = (root, offX, offY, depth) => {
+          if (!root || depth > 4) return null;
+          try {
+            const direct = root.querySelector('[data-orca-ref="' + refVal.replace(/"/g, '\\\\"') + '"]');
+            if (direct) return { el: direct, offX, offY };
+          } catch {}
+          let all = [];
+          try { all = Array.from(root.querySelectorAll('*')); } catch { return null; }
+          for (const el of all) {
+            if (el.shadowRoot) {
+              const hit = findInRoot(el.shadowRoot, offX, offY, depth + 1);
+              if (hit) return hit;
+            }
+            if (el.tagName === 'IFRAME') {
+              try {
+                if (el.contentDocument) {
+                  const fr = el.getBoundingClientRect();
+                  const hit = findInRoot(el.contentDocument, offX + fr.left, offY + fr.top, depth + 1);
+                  if (hit) return hit;
+                }
+              } catch {}
+            }
+          }
+          return null;
+        };
+        const hit = findInRoot(document, 0, 0, 0);
+        if (!hit) return null;
+        const { el, offX, offY } = hit;
+        try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
+        const r = el.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return null;
+        const left = r.left + offX;
+        const top = r.top + offY;
+        const txt = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.tagName).trim().slice(0, 40);
+        const isPassword = el.tagName === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'password';
+        return {
+          x: Math.round(left + r.width / 2),
+          y: Math.round(top + r.height / 2),
+          label: (txt || el.tagName.toLowerCase()) + ' (' + refVal + ')',
+          isPassword,
+          box: { x: Math.round(left), y: Math.round(top), width: Math.round(r.width), height: Math.round(r.height) }
+        };
+      })()`).catch(() => null)
+
+      if (live) return live
+
+      const tabKey = this.activeTabId || '__default__'
+      const found = this.snapshotRefsByTab.get(tabKey)?.get(normalized)
       if (!found) {
         throw new Error(`未找到元素引用 ${normalized}，请先调用 chrome_snapshot 获取最新页面元素`)
       }
@@ -894,6 +1065,7 @@ export class CdpPageClient {
         x: found.x,
         y: found.y,
         label: `${found.name} (${normalized})`,
+        isPassword: found.type === 'password',
         box: {
           x: Math.max(0, Math.round(found.x - found.width / 2)),
           y: Math.max(0, Math.round(found.y - found.height / 2)),
@@ -907,18 +1079,50 @@ export class CdpPageClient {
         x: number
         y: number
         label: string
+        isPassword: boolean
         box: { x: number; y: number; width: number; height: number }
       } | null>(`(() => {
-        const el = document.querySelector(${JSON.stringify(target.selector)});
-        if (!el) return null;
-        el.scrollIntoView({ block: 'center', inline: 'center' });
+        const sel = ${JSON.stringify(target.selector)};
+        const findInRoot = (root, offX, offY, depth) => {
+          if (!root || depth > 4) return null;
+          try {
+            const direct = root.querySelector(sel);
+            if (direct) return { el: direct, offX, offY };
+          } catch {}
+          let all = [];
+          try { all = Array.from(root.querySelectorAll('*')); } catch { return null; }
+          for (const el of all) {
+            if (el.shadowRoot) {
+              const hit = findInRoot(el.shadowRoot, offX, offY, depth + 1);
+              if (hit) return hit;
+            }
+            if (el.tagName === 'IFRAME') {
+              try {
+                if (el.contentDocument) {
+                  const fr = el.getBoundingClientRect();
+                  const hit = findInRoot(el.contentDocument, offX + fr.left, offY + fr.top, depth + 1);
+                  if (hit) return hit;
+                }
+              } catch {}
+            }
+          }
+          return null;
+        };
+        const hit = findInRoot(document, 0, 0, 0);
+        if (!hit) return null;
+        const { el, offX, offY } = hit;
+        try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
         const r = el.getBoundingClientRect();
+        const left = r.left + offX;
+        const top = r.top + offY;
         const txt = (el.getAttribute('aria-label') || el.innerText || el.tagName).trim().slice(0, 40);
+        const isPassword = el.tagName === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'password';
         return {
-          x: Math.round(r.left + r.width / 2),
-          y: Math.round(r.top + r.height / 2),
+          x: Math.round(left + r.width / 2),
+          y: Math.round(top + r.height / 2),
           label: txt,
-          box: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
+          isPassword,
+          box: { x: Math.round(left), y: Math.round(top), width: Math.round(r.width), height: Math.round(r.height) }
         };
       })()`)
       if (!found) throw new Error(`未匹配到选择器: ${target.selector}`)
@@ -1036,14 +1240,25 @@ export class CdpPageClient {
       const frame = p.frame as { parentId?: string; url?: string } | undefined
       if (frame && !frame.parentId && frame.url) {
         this.callbacks.onNavigation(frame.url, '')
-        this.scheduleBootstrapFrame(240)
+        if (this.streaming) {
+          this.scheduleBootstrapFrame(240)
+        }
       }
       return
     }
 
     if (method === 'Page.domContentEventFired' || method === 'Page.loadEventFired') {
+      for (const fn of [...this.navSettleWaiters]) {
+        try {
+          fn()
+        } catch {
+          // ignore
+        }
+      }
       this.callbacks.onPageLoaded?.()
-      this.scheduleBootstrapFrame(120)
+      if (this.streaming) {
+        this.scheduleBootstrapFrame(120)
+      }
       return
     }
 

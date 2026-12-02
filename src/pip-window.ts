@@ -1,4 +1,4 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -7,6 +7,37 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
+
+/**
+ * Pack a JPEG frame + JSON metadata into a compact WebSocket Binary frame:
+ * [4-byte UInt32BE metaByteLen][UTF-8 JSON meta][raw JPEG bytes]
+ * Eliminates 33% Base64 wire inflation and frontend string-decoding GC churn.
+ */
+export function encodeBinaryPipFrame(
+  meta: { tabId?: string; width: number; height: number; fps: number; timestamp: number },
+  base64Jpeg: string
+): Buffer {
+  const metaBuf = Buffer.from(JSON.stringify(meta), 'utf8')
+  const jpegBuf = Buffer.from(base64Jpeg, 'base64')
+  const out = Buffer.allocUnsafe(4 + metaBuf.length + jpegBuf.length)
+  out.writeUInt32BE(metaBuf.length, 0)
+  metaBuf.copy(out, 4)
+  jpegBuf.copy(out, 4 + metaBuf.length)
+  return out
+}
+
+function isOwnedPipProcess(pid: number): boolean {
+  if (process.platform !== 'darwin') return false
+  try {
+    const out = execFileSync('ps', ['-p', String(pid), '-o', 'comm='], {
+      encoding: 'utf8',
+      timeout: 800
+    }).trim()
+    return out.includes('chrome-stage-pip')
+  } catch {
+    return false
+  }
+}
 
 export class MacOsPipManager {
   private child: ChildProcess | null = null
@@ -38,7 +69,7 @@ export class MacOsPipManager {
       if (!fs.existsSync(this.pidFile)) return
       const raw = fs.readFileSync(this.pidFile, 'utf8').trim()
       const pid = Number(raw)
-      if (Number.isInteger(pid) && pid > 1 && pid !== this.child?.pid) {
+      if (Number.isInteger(pid) && pid > 1 && pid !== this.child?.pid && isOwnedPipProcess(pid)) {
         try {
           process.kill(pid, 'SIGTERM')
         } catch {
@@ -162,7 +193,10 @@ export class MacOsPipManager {
   }
 }
 
-export function renderPipHtml(mcpPort: number): string {
+export function renderPipHtml(mcpPort: number, token = ''): string {
+  const wsUrl = token
+    ? `ws://127.0.0.1:${mcpPort}/pip?token=${encodeURIComponent(token)}`
+    : `ws://127.0.0.1:${mcpPort}/pip`
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -219,6 +253,17 @@ export function renderPipHtml(mcpPort: number): string {
   }
   .hdr-dot.busy { background: #3b82f6; animation: pulse 1s infinite; }
   .hdr-dot.paused { background: #f59e0b; }
+  .profile-badge {
+    display: none; align-items: center; gap: 3px;
+    max-width: 84px; padding: 1px 6px; border-radius: 999px;
+    background: rgba(59, 130, 246, 0.18); border: 1px solid rgba(96, 165, 250, 0.35);
+    color: #bfdbfe; font-size: 9.5px; font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0;
+  }
+  .profile-badge.show { display: inline-flex; }
+  .profile-badge.warn {
+    background: rgba(245, 158, 11, 0.2); border-color: rgba(245, 158, 11, 0.5); color: #fde68a;
+  }
   .tab-chip {
     flex: 1; min-width: 0;
     font-size: 11px; font-weight: 600; color: #e2e8f0;
@@ -256,7 +301,7 @@ export function renderPipHtml(mcpPort: number): string {
   }
   .stage.is-empty { box-shadow: none; width: 100% !important; height: 100% !important; }
   .pip-shell.paused .stage { cursor: default; }
-  #frameImg {
+  #frameImg, #frameCanvas {
     display: block; width: 100%; height: 100%;
     object-fit: contain; pointer-events: none;
     border-radius: 7px;
@@ -420,17 +465,19 @@ export function renderPipHtml(mcpPort: number): string {
     <div id="topBar" class="top-bar" title="按住此处拖动悬浮小窗，双击标题跳转真实 Chrome">
       <span class="grip" aria-hidden="true">⋮⋮</span>
       <span id="hdrDot" class="hdr-dot"></span>
+      <span id="profileBadge" class="profile-badge"></span>
       <span id="tabChip" class="tab-chip">Chrome Live Stage</span>
       <button id="btnWall" class="hbtn" aria-label="切换多标签小窗视图" title="切换多标签小窗平铺视图" style="display:none">⊞ 0</button>
       <button id="btnJumpTop" class="hbtn" aria-label="跳转到真实 Chrome 标签页" title="跳转到真实 Chrome 中正在操作的标签页" disabled>↗<span class="lbl-full"> 跳转</span></button>
       <button id="btnExpand" class="hbtn" aria-label="放大或还原悬浮小窗" title="放大 / 还原小窗尺寸">⤢</button>
-      <button id="btnClose" class="hbtn close-btn" aria-label="关闭悬浮小窗" title="关闭悬浮小窗">×</button>
+      <button id="btnClose" class="hbtn close-btn" aria-label="关闭悬浮小窗" title="关闭悬浮小窗（空闲时自动释放 Chrome 调试标记）">×</button>
     </div>
 
     <div id="toast" class="toast"></div>
 
     <div id="stageArea" class="stage-area">
       <div id="stage" class="stage is-empty" title="观看态：拖拽挪动小窗，双击跳转 Chrome，滚轮只读滚动">
+        <canvas id="frameCanvas" style="display:none"></canvas>
         <img id="frameImg" style="display:none" decoding="async" alt="Chrome Live Stage" />
         <div id="empty" class="empty">正在连接 Orca Chrome Live Stage…</div>
         <div id="aiBox" class="ai-box"></div>
@@ -458,6 +505,7 @@ let wsConnected = false;
 const shell = document.getElementById('shell');
 const topBar = document.getElementById('topBar');
 const hdrDot = document.getElementById('hdrDot');
+const profileBadge = document.getElementById('profileBadge');
 const tabChip = document.getElementById('tabChip');
 const btnWall = document.getElementById('btnWall');
 const btnJumpTop = document.getElementById('btnJumpTop');
@@ -467,6 +515,8 @@ const toastEl = document.getElementById('toast');
 const stageArea = document.getElementById('stageArea');
 const wallArea = document.getElementById('wallArea');
 const tabRail = document.getElementById('tabRail');
+const frameCanvas = document.getElementById('frameCanvas');
+const frameCtx = frameCanvas.getContext('2d', { alpha: false });
 const frameImg = document.getElementById('frameImg');
 const empty = document.getElementById('empty');
 const pill = document.getElementById('pill');
@@ -480,7 +530,7 @@ const aiDotLbl = document.getElementById('aiDotLbl');
 const stage = document.getElementById('stage');
 const ime = document.getElementById('ime');
 
-let state = { connected: false, viewportWidth: 1280, viewportHeight: 800, aiPaused: false, humanRequestReason: null, activeTabId: null, operatedTabIds: [], pipPinned: false, autoCloseCountdownSec: null };
+let state = { connected: false, viewportWidth: 1280, viewportHeight: 800, aiPaused: false, humanRequestReason: null, activeTabId: null, operatedTabIds: [], pipPinned: false, autoCloseCountdownSec: null, activeProfileName: null, activeProfileEmail: null, activeProfileDir: null, pinnedProfile: null, extensionNeedsRefresh: false };
 let tabs = [];
 let operatedTabIds = [];
 const thumbs = new Map();
@@ -488,16 +538,30 @@ let wallOpen = false;
 let railKey = '';
 let wallKey = '';
 let pendingFrame = null;
+let pendingBinFrame = null;
 let rafId = null;
+let binRafId = null;
 let hideTimer = null;
 let toastTimer = null;
 let composing = false;
 let lastRenderedTabId = null;
+let lastLayoutKey = '';
+let cachedAvailW = 0;
+let cachedAvailH = 0;
+let hasVisibleFrame = false;
+let lastNatW = 1280;
+let lastNatH = 800;
+let viewportReportTimer = null;
+let wsFailCount = 0;
+const WS_MAX_FAILS = 5;
+const textDecoder = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
 
 window.__onPipResize = (isExpanded) => {
   btnExpand.textContent = isExpanded ? '⤡' : '⤢';
   btnExpand.title = isExpanded ? '还原紧凑小窗尺寸' : '放大悬浮小窗';
-  layoutStageBox();
+  measureStageArea();
+  layoutStageBox(true);
+  scheduleViewportReport();
 };
 
 function nativeCmd(cmd) {
@@ -515,6 +579,17 @@ function send(msg) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 
+function scheduleViewportReport() {
+  clearTimeout(viewportReportTimer);
+  viewportReportTimer = setTimeout(() => {
+    if (!wsConnected) return;
+    const w = Math.max(240, Math.round(stageArea.clientWidth || window.innerWidth || 468));
+    const h = Math.max(180, Math.round(stageArea.clientHeight || window.innerHeight || 356));
+    const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+    send({ type: 'viewport', width: w, height: h, dpr });
+  }, 160);
+}
+
 function jumpToChrome(tabId) {
   if (!state.activeTabId && !tabId) return;
   send({ type: 'focusTab', ...(tabId ? { tabId } : {}) });
@@ -525,24 +600,34 @@ function esc(s) {
   return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
-function layoutStageBox() {
-  if (frameImg.style.display === 'none') {
-    stage.classList.add('is-empty');
-    return;
-  }
-  stage.classList.remove('is-empty');
+function measureStageArea() {
   const cs = getComputedStyle(stageArea);
   const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
   const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
-  const availW = Math.max(40, stageArea.clientWidth - padX);
-  const availH = Math.max(40, stageArea.clientHeight - padY);
-  const natW = frameImg.naturalWidth || state.viewportWidth || 1280;
-  const natH = frameImg.naturalHeight || state.viewportHeight || 800;
+  cachedAvailW = Math.max(40, stageArea.clientWidth - padX);
+  cachedAvailH = Math.max(40, stageArea.clientHeight - padY);
+}
+
+function layoutStageBox(force) {
+  if (!hasVisibleFrame) {
+    if (lastLayoutKey !== 'empty') {
+      lastLayoutKey = 'empty';
+      stage.classList.add('is-empty');
+    }
+    return;
+  }
+  if (!cachedAvailW || !cachedAvailH) measureStageArea();
+  const natW = lastNatW || state.viewportWidth || 1280;
+  const natH = lastNatH || state.viewportHeight || 800;
+  const key = cachedAvailW + 'x' + cachedAvailH + ':' + natW + 'x' + natH;
+  if (!force && key === lastLayoutKey) return;
+  lastLayoutKey = key;
+  stage.classList.remove('is-empty');
   const ar = Math.max(0.2, natW / Math.max(1, natH));
-  let w = availW;
+  let w = cachedAvailW;
   let h = Math.round(w / ar);
-  if (h > availH) {
-    h = availH;
+  if (h > cachedAvailH) {
+    h = cachedAvailH;
     w = Math.round(h * ar);
   }
   stage.style.width = Math.max(40, w) + 'px';
@@ -550,10 +635,24 @@ function layoutStageBox() {
 }
 
 if (typeof ResizeObserver !== 'undefined') {
-  new ResizeObserver(() => layoutStageBox()).observe(stageArea);
+  new ResizeObserver(() => {
+    measureStageArea();
+    layoutStageBox(true);
+    scheduleViewportReport();
+  }).observe(stageArea);
 }
-window.addEventListener('resize', layoutStageBox);
-frameImg.onload = layoutStageBox;
+window.addEventListener('resize', () => {
+  measureStageArea();
+  layoutStageBox(true);
+  scheduleViewportReport();
+});
+frameImg.onload = () => {
+  if (frameImg.naturalWidth && frameImg.naturalHeight) {
+    lastNatW = frameImg.naturalWidth;
+    lastNatH = frameImg.naturalHeight;
+  }
+  layoutStageBox(false);
+};
 
 function getOrderedStageTabs() {
   const byId = new Map(tabs.map((t) => [t.id, t]));
@@ -680,6 +779,83 @@ function renderMultiTabUi() {
   layoutStageBox();
 }
 
+function showCanvasFrame() {
+  hasVisibleFrame = true;
+  frameCanvas.style.display = 'block';
+  frameImg.style.display = 'none';
+  empty.style.display = 'none';
+}
+
+function showImgFrame() {
+  hasVisibleFrame = true;
+  frameImg.style.display = 'block';
+  frameCanvas.style.display = 'none';
+  empty.style.display = 'none';
+}
+
+function hideAllFrames() {
+  hasVisibleFrame = false;
+  frameCanvas.style.display = 'none';
+  frameImg.style.display = 'none';
+}
+
+function paintBinaryFrame(buf) {
+  pendingBinFrame = buf;
+  if (binRafId !== null) return;
+  binRafId = requestAnimationFrame(() => {
+    binRafId = null;
+    const raw = pendingBinFrame;
+    pendingBinFrame = null;
+    if (!raw || raw.byteLength < 8) return;
+    const view = new DataView(raw);
+    const metaLen = view.getUint32(0, false);
+    if (metaLen <= 0 || 4 + metaLen >= raw.byteLength) return;
+    let meta;
+    try {
+      const metaBytes = new Uint8Array(raw, 4, metaLen);
+      meta = JSON.parse(textDecoder ? textDecoder.decode(metaBytes) : String.fromCharCode(...metaBytes));
+    } catch {
+      return;
+    }
+    const jpegBytes = new Uint8Array(raw, 4 + metaLen);
+    const blob = new Blob([jpegBytes], { type: 'image/jpeg' });
+    if (meta.tabId && state.activeTabId && meta.tabId !== state.activeTabId) {
+      return;
+    }
+    state.viewportWidth = meta.width || state.viewportWidth;
+    state.viewportHeight = meta.height || state.viewportHeight;
+    const tid = meta.tabId || state.activeTabId;
+    if (tid) lastRenderedTabId = tid;
+
+    if (typeof createImageBitmap === 'function' && frameCtx) {
+      createImageBitmap(blob).then((bmp) => {
+        if (frameCanvas.width !== bmp.width || frameCanvas.height !== bmp.height) {
+          frameCanvas.width = bmp.width;
+          frameCanvas.height = bmp.height;
+        }
+        frameCtx.drawImage(bmp, 0, 0);
+        lastNatW = bmp.width || meta.width || 1280;
+        lastNatH = bmp.height || meta.height || 800;
+        bmp.close();
+        showCanvasFrame();
+        layoutStageBox(false);
+      }).catch(() => {});
+    } else {
+      const objUrl = URL.createObjectURL(blob);
+      frameImg.onload = () => {
+        URL.revokeObjectURL(objUrl);
+        if (frameImg.naturalWidth && frameImg.naturalHeight) {
+          lastNatW = frameImg.naturalWidth;
+          lastNatH = frameImg.naturalHeight;
+        }
+        layoutStageBox(false);
+      };
+      frameImg.src = objUrl;
+      showImgFrame();
+    }
+  });
+}
+
 function paintFrame(f) {
   pendingFrame = f;
   if (rafId !== null) return;
@@ -694,71 +870,86 @@ function paintFrame(f) {
       return;
     }
     frameImg.src = 'data:image/jpeg;base64,' + cur.data;
-    frameImg.style.display = 'block';
-    empty.style.display = 'none';
+    showImgFrame();
     state.viewportWidth = cur.width;
     state.viewportHeight = cur.height;
+    lastNatW = cur.width || lastNatW;
+    lastNatH = cur.height || lastNatH;
     const tid = cur.tabId || state.activeTabId;
     if (tid) {
       lastRenderedTabId = tid;
       thumbs.set(tid, cur.data);
     }
-    layoutStageBox();
+    layoutStageBox(false);
   });
 }
 
 function updateEmptyState() {
   if (!wsConnected) {
-    frameImg.style.display = 'none';
+    hideAllFrames();
     empty.textContent = '连接已断开，正在自动重连 Orca…';
     empty.style.display = 'block';
-    layoutStageBox();
+    layoutStageBox(false);
     return;
   }
   if (!state.connected) {
-    frameImg.style.display = 'none';
-    empty.textContent = '尚未连接 Chrome\\n请在 Orca 小屏中连接主 Chrome 扩展';
+    hideAllFrames();
+    empty.textContent = '等待连接 Chrome\\n请确认主 Chrome 扩展已启用';
     empty.style.display = 'block';
-    layoutStageBox();
+    layoutStageBox(false);
     return;
   }
   if (!state.activeTabId || operatedTabIds.length === 0) {
-    frameImg.style.display = 'none';
+    hideAllFrames();
     frameImg.removeAttribute('src');
     lastRenderedTabId = null;
     empty.textContent = '✨ 已就绪 · 等待 AI 操作浏览器\\n仅展示 AI 正在操作的标签页';
     empty.style.display = 'block';
-    layoutStageBox();
+    layoutStageBox(false);
   } else if (lastRenderedTabId !== state.activeTabId) {
     const cached = thumbs.get(state.activeTabId);
     if (cached) {
       frameImg.src = 'data:image/jpeg;base64,' + cached;
-      frameImg.style.display = 'block';
-      empty.style.display = 'none';
+      showImgFrame();
       lastRenderedTabId = state.activeTabId;
-      layoutStageBox();
+      layoutStageBox(false);
     } else {
-      frameImg.style.display = 'none';
+      hideAllFrames();
       frameImg.removeAttribute('src');
       empty.textContent = '正在加载标签页画面…';
       empty.style.display = 'block';
-      layoutStageBox();
+      layoutStageBox(false);
     }
   }
 }
 
 function connectWs() {
   try {
-    ws = new WebSocket('ws://127.0.0.1:${mcpPort}/pip');
+    ws = new WebSocket(${JSON.stringify(wsUrl)});
+    ws.binaryType = 'arraybuffer';
   } catch {
-    setTimeout(connectWs, 1200);
+    wsFailCount += 1;
+    if (wsFailCount >= WS_MAX_FAILS) { nativeCmd('close'); return; }
+    setTimeout(connectWs, 1800);
     return;
   }
   ws.onopen = () => {
     wsConnected = true;
+    wsFailCount = 0;
+    measureStageArea();
+    scheduleViewportReport();
   };
   ws.onmessage = (ev) => {
-    const m = JSON.parse(ev.data);
+    if (typeof ev.data !== 'string') {
+      if (ev.data instanceof ArrayBuffer) paintBinaryFrame(ev.data);
+      return;
+    }
+    let m;
+    try {
+      m = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
     if (m.type === 'frame') {
       paintFrame(m.frame);
     } else if (m.type === 'tabThumb' && m.thumb?.tabId) {
@@ -773,15 +964,34 @@ function connectWs() {
     } else if (m.type === 'close') {
       nativeCmd('close');
     } else if (m.type === 'state') {
+      const prevPaused = Boolean(state.aiPaused);
       state = m.state;
       if (Array.isArray(state.operatedTabIds)) operatedTabIds = state.operatedTabIds;
       if (!state.pipOpen && !state.pipPinned && operatedTabIds.length === 0) {
         nativeCmd('close');
       }
+      if (prevPaused && !state.aiPaused) {
+        nativeCmd('releaseFocus');
+      }
       const hasActive = Boolean(state.connected && state.activeTabId && operatedTabIds.length > 0);
       tabChip.textContent = hasActive ? (state.activeTitle || 'Chrome Live Stage') : 'Chrome Live Stage';
       btnJumpTop.disabled = !hasActive;
       pill.classList.toggle('hidden', !hasActive);
+
+      // Profile Badge (shows active Chrome profile / pinned lock / extension refresh warning)
+      const profLabel = state.activeProfileName || state.activeProfileDir || state.activeProfileEmail || '';
+      if (profLabel) {
+        const prefix = state.extensionNeedsRefresh ? '↻ ' : state.pinnedProfile ? '📌 ' : '';
+        profileBadge.textContent = prefix + profLabel;
+        profileBadge.title =
+          (state.activeProfileName || '') +
+          (state.activeProfileDir ? ' (' + state.activeProfileDir + ')' : '') +
+          (state.activeProfileEmail ? ' <' + state.activeProfileEmail + '>' : '') +
+          (state.extensionNeedsRefresh ? ' · 建议在 chrome://extensions 刷新扩展' : '');
+        profileBadge.className = 'profile-badge show' + (state.extensionNeedsRefresh ? ' warn' : '');
+      } else {
+        profileBadge.className = 'profile-badge';
+      }
 
       const isBusy = Boolean(state.aiBusy) && !state.aiPaused;
       shell.classList.toggle('ai-busy', isBusy);
@@ -797,7 +1007,7 @@ function connectWs() {
         btnAction.textContent = '✅ 交还 AI';
       } else if (state.aiPaused) {
         dot.className = 'dot paused';
-        pillText.textContent = '人工接管 · 可点击输入';
+        pillText.textContent = '人工接管 · 支持点击/拖拽/快捷键';
         btnAction.className = 'pbtn warn';
         btnAction.textContent = '▶ 恢复 AI';
       } else if (isBusy) {
@@ -845,8 +1055,13 @@ function connectWs() {
   };
   ws.onclose = () => {
     wsConnected = false;
+    wsFailCount += 1;
     updateEmptyState();
-    setTimeout(connectWs, 1200);
+    if (wsFailCount >= WS_MAX_FAILS) {
+      nativeCmd('close');
+      return;
+    }
+    setTimeout(connectWs, 1800);
   };
 }
 connectWs();
@@ -873,16 +1088,32 @@ btnPin.onclick = (e) => {
 };
 btnJumpTop.onclick = (e) => { e.stopPropagation(); jumpToChrome(); };
 btnExpand.onclick = (e) => { e.stopPropagation(); nativeCmd('toggleExpand'); };
-btnClose.onclick = (e) => { e.stopPropagation(); nativeCmd('close'); };
+btnClose.onclick = (e) => {
+  e.stopPropagation();
+  send({ type: 'pipUserClose' });
+  setTimeout(() => nativeCmd('close'), 40);
+};
 
 btnAction.onclick = (e) => {
   e.stopPropagation();
-  if (state.humanRequestReason) send({ type: 'resolveHuman' });
-  else send({ type: 'setPaused', paused: !state.aiPaused });
+  if (state.humanRequestReason) {
+    nativeCmd('releaseFocus');
+    send({ type: 'resolveHuman' });
+  } else {
+    const nextPaused = !state.aiPaused;
+    if (nextPaused) {
+      nativeCmd('focusForInput');
+      ime.focus();
+    } else {
+      nativeCmd('releaseFocus');
+    }
+    send({ type: 'setPaused', paused: nextPaused });
+  }
 };
 
 function mapPt(e) {
-  const r = frameImg.getBoundingClientRect();
+  const el = frameCanvas.style.display !== 'none' ? frameCanvas : frameImg;
+  const r = el.getBoundingClientRect();
   if (!r.width || !r.height) return null;
   return {
     x: Math.round(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * state.viewportWidth),
@@ -892,10 +1123,17 @@ function mapPt(e) {
 
 // Codex-grade Watching vs Takeover interaction:
 // - Watching mode (!aiPaused): zero accidental webpage clicks; drag > 6px moves window natively; double-click jumps straight to Chrome!
-// - Takeover mode (aiPaused): full mouse, drag-select, wheel, keyboard & Cmd+V paste passthrough!
+// - Takeover mode (aiPaused): full mouse, drag-select/hover mousemove, right-click, wheel, keyboard & Cmd+A/C/X/V/Z shortcuts!
 let dragStart = null;
 let didWindowDrag = false;
 let watchHintTimer = null;
+let lastMouseMoveSentAt = 0;
+
+stage.addEventListener('contextmenu', (e) => {
+  if (state.aiPaused && state.activeTabId) {
+    e.preventDefault();
+  }
+});
 
 stage.addEventListener('mousedown', (e) => {
   if (!state.activeTabId) { nativeCmd('startDrag'); return; }
@@ -913,11 +1151,22 @@ stage.addEventListener('mousedown', (e) => {
     return;
   }
   const pt = mapPt(e); if (!pt) return;
+  nativeCmd('focusForInput');
   ime.focus();
   send({ type: 'mouse', event: { type: 'mousePressed', x: pt.x, y: pt.y, button: e.button === 2 ? 'right' : 'left', clickCount: e.detail || 1 } });
 });
 
 window.addEventListener('mousemove', (e) => {
+  if (state.aiPaused && state.activeTabId) {
+    const now = performance.now();
+    if (now - lastMouseMoveSentAt < 22) return;
+    const pt = mapPt(e);
+    if (!pt) return;
+    lastMouseMoveSentAt = now;
+    const btn = (e.buttons & 1) ? 'left' : (e.buttons & 2) ? 'right' : 'none';
+    send({ type: 'mouse', event: { type: 'mouseMoved', x: pt.x, y: pt.y, button: btn, buttons: e.buttons || 0 } });
+    return;
+  }
   if (!dragStart || didWindowDrag || state.aiPaused) return;
   const dx = e.clientX - dragStart.x;
   const dy = e.clientY - dragStart.y;
@@ -973,10 +1222,18 @@ ime.addEventListener('input', () => {
 });
 ime.addEventListener('keydown', (e) => {
   if (composing || !state.aiPaused) return;
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') return; // let paste event handle Cmd+V
+  const lower = e.key.toLowerCase();
+  if ((e.metaKey || e.ctrlKey) && lower === 'v') return; // let paste event handle Cmd+V
+  if ((e.metaKey || e.ctrlKey) && ['a', 'c', 'x', 'z'].includes(lower)) {
+    e.preventDefault();
+    const mods = (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+    send({ type: 'key', key: lower, modifiers: mods });
+    return;
+  }
   if (['Enter','Backspace','Tab','Escape','Delete','Home','End','PageUp','PageDown','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)) {
     e.preventDefault();
-    send({ type: 'key', key: e.key });
+    const mods = (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+    send({ type: 'key', key: e.key, modifiers: mods });
   }
 });
 </script>

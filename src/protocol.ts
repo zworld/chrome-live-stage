@@ -9,8 +9,23 @@ export interface ChromeTabInfo {
   title: string
   url: string
   type: string
+  windowId?: number
+  active?: boolean
   faviconUrl?: string
   webSocketDebuggerUrl?: string
+}
+
+export interface ConnectedProfileSummary {
+  id: string
+  profileDir: string | null
+  profileName: string
+  email: string
+  extVersion: string
+  needsRefresh: boolean
+  hasFocusedWindow: boolean
+  lastFocusedAt: number
+  tabCount: number
+  active: boolean
 }
 
 export interface StageState {
@@ -20,8 +35,14 @@ export interface StageState {
   cdpSource: 'extension' | 'port' | 'active-port' | 'launched' | null
   extensionConnected: boolean
   extensionNeedsRefresh: boolean
+  expectedExtVersion: string
   extensionPath: string
   browserVersion: string | null
+  activeProfileDir: string | null
+  activeProfileName: string | null
+  activeProfileEmail: string | null
+  pinnedProfile: string | null
+  connectedProfiles: ConnectedProfileSummary[]
   mcpUrl: string
   mcpListening: boolean
   pipOpen: boolean
@@ -174,9 +195,9 @@ declare module 'orca' {
         macros: SavedMacro[]
       }
     }
-    'stage.connect': { input?: { port?: number }; output: { state: StageState; tabs: ChromeTabInfo[] } }
+    'stage.connect': { input?: { port?: number; profile?: string }; output: { state: StageState; tabs: ChromeTabInfo[] } }
     'stage.disconnect': { input?: undefined; output: { state: StageState } }
-    'stage.launchChrome': { input?: { url?: string }; output: { state: StageState; tabs: ChromeTabInfo[] } }
+    'stage.launchChrome': { input?: { url?: string; profile?: string }; output: { state: StageState; tabs: ChromeTabInfo[] } }
     'stage.listTabs': { input?: undefined; output: { tabs: ChromeTabInfo[]; activeTabId: string | null } }
     'stage.attachTab': { input: { tabId: string }; output: { state: StageState } }
     'stage.focusTab': { input?: { tabId?: string }; output: { ok: boolean; tabId: string | null; url: string | null } }

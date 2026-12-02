@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import http from 'node:http'
 import type net from 'node:net'
 import { renderPipHtml } from './pip-window'
@@ -69,9 +70,19 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(JSON.stringify(body))
 }
 
+function safeEqualStrings(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'))
+  } catch {
+    return false
+  }
+}
+
 export class LocalMcpBridge {
   private server: http.Server | null = null
   private port = 19222
+  private readonly pipToken = crypto.randomBytes(24).toString('hex')
   private handlers: McpBridgeHandlers
 
   constructor(handlers: McpBridgeHandlers) {
@@ -86,8 +97,12 @@ export class LocalMcpBridge {
     return `http://127.0.0.1:${this.port}/mcp`
   }
 
+  get token(): string {
+    return this.pipToken
+  }
+
   get pipUiUrl(): string {
-    return `http://127.0.0.1:${this.port}/pip-ui`
+    return `http://127.0.0.1:${this.port}/pip-ui?token=${this.pipToken}`
   }
 
   async start(port: number): Promise<void> {
@@ -112,7 +127,9 @@ export class LocalMcpBridge {
           'Cache-Control': 'no-store'
         })
         if (req.method === 'HEAD') return res.end()
-        return res.end(renderPipHtml(this.port))
+        const provided = reqUrl.searchParams.get('token') || ''
+        const verifiedToken = safeEqualStrings(provided, this.pipToken) ? this.pipToken : ''
+        return res.end(renderPipHtml(this.port, verifiedToken))
       }
 
       if (req.method === 'GET' && reqUrl.pathname === '/mcp') {
@@ -155,12 +172,28 @@ export class LocalMcpBridge {
 
     server.on('upgrade', (req, socket) => {
       const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${this.port}`)
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : ''
+
       if (reqUrl.pathname === '/ext' && this.handlers.onExtensionSocket) {
+        // CSWSH protection: only Chrome MV3 extensions may connect to /ext.
+        if (!origin.startsWith('chrome-extension://')) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+          socket.destroy()
+          return
+        }
         const ws = acceptWebSocketUpgrade(req, socket as net.Socket, '/ext')
         if (ws) this.handlers.onExtensionSocket(ws)
         return
       }
       if (reqUrl.pathname === '/pip' && this.handlers.onPipSocket) {
+        // CSWSH protection: require local PiP origin AND per-session random token.
+        const allowedOrigins = new Set([`http://127.0.0.1:${this.port}`, `http://localhost:${this.port}`])
+        const token = reqUrl.searchParams.get('token') || ''
+        if (!allowedOrigins.has(origin) || !safeEqualStrings(token, this.pipToken)) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+          socket.destroy()
+          return
+        }
         const ws = acceptWebSocketUpgrade(req, socket as net.Socket, '/pip')
         if (ws) this.handlers.onPipSocket(ws)
         return

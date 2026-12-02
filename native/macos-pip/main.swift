@@ -19,16 +19,28 @@ final class PipDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         super.init()
     }
 
+    private func clampRectToVisibleScreen(_ rect: NSRect) -> NSRect {
+        let screens = NSScreen.screens
+        let chosenScreen = screens.max { a, b in
+            let ia = a.visibleFrame.intersection(rect)
+            let ib = b.visibleFrame.intersection(rect)
+            return (ia.width * ia.height) < (ib.width * ib.height)
+        } ?? NSScreen.main
+
+        let vf = chosenScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let w = min(max(310, rect.width), max(310, vf.width - 24))
+        let h = min(max(230, rect.height), max(230, vf.height - 24))
+        let x = max(vf.minX + 12, min(rect.origin.x, vf.maxX - w - 12))
+        let y = max(vf.minY + 12, min(rect.origin.y, vf.maxY - h - 12))
+        return NSRect(x: x, y: y, width: w, height: h)
+    }
+
     private func loadInitialRect() -> NSRect {
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         if let saved = UserDefaults.standard.string(forKey: frameDefaultsKey) {
             let r = NSRectFromString(saved)
             if r.width >= 310 && r.height >= 230 {
-                // Ensure the saved rect intersects at least one visible screen
-                let visible = NSScreen.screens.contains { $0.visibleFrame.intersects(r) }
-                if visible {
-                    return r
-                }
+                return clampRectToVisibleScreen(r)
             }
         }
         let width: CGFloat = 468
@@ -84,7 +96,7 @@ final class PipDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
-        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        config.preferences.setValue(false, forKey: "developerExtrasEnabled")
 
         let wv = WKWebView(frame: p.contentView!.bounds, configuration: config)
         wv.autoresizingMask = [.width, .height]
@@ -122,6 +134,13 @@ final class PipDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             if let event = NSApp.currentEvent {
                 panel.performDrag(with: event)
             }
+        } else if cmd == "focusForInput" {
+            // Allow reliable Chinese IME / keyboard input when user explicitly enters Takeover mode.
+            panel.becomesKeyOnlyIfNeeded = false
+            panel.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: false)
+        } else if cmd == "releaseFocus" {
+            panel.becomesKeyOnlyIfNeeded = true
         } else if cmd == "close" {
             saveFrame()
             panel.close()
@@ -130,12 +149,10 @@ final class PipDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             let cur = panel.frame
             let targetW: CGFloat = expanded ? 640 : 468
             let targetH: CGFloat = expanded ? 480 : 356
-            let screenFrame = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            var nextX = cur.maxX - targetW
-            var nextY = cur.minY
-            nextX = max(screenFrame.minX + 12, min(nextX, screenFrame.maxX - targetW - 12))
-            nextY = max(screenFrame.minY + 12, min(nextY, screenFrame.maxY - targetH - 12))
-            panel.setFrame(NSRect(x: nextX, y: nextY, width: targetW, height: targetH), display: true, animate: true)
+            let nextRect = clampRectToVisibleScreen(
+                NSRect(x: cur.maxX - targetW, y: cur.minY, width: targetW, height: targetH)
+            )
+            panel.setFrame(nextRect, display: true, animate: true)
             saveFrame()
             syncExpandUi()
         }

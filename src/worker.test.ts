@@ -1,10 +1,19 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import { stripOrcaTitlePrefix } from './cdp-client'
+import {
+  isAutoProfileQuery,
+  matchChromeProfile,
+  readLocalChromeProfiles,
+  type ChromeProfileInfo
+} from './chrome-profiles'
 import { ChromeExtensionBridge } from './extension-bridge'
 import { LocalMcpBridge } from './mcp-server'
-import { MacOsPipManager, renderPipHtml } from './pip-window'
+import { encodeBinaryPipFrame, MacOsPipManager, renderPipHtml } from './pip-window'
 import * as worker from './worker'
 import type { SimpleWsClient } from './ws-server'
 
@@ -200,9 +209,9 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.equal(stripOrcaTitlePrefix('普通标题'), '普通标题')
   })
 
-  test('renderPipHtml embeds native drag, multi-tab rail/wall, auto-reconnect, jump-to-tab, and takeover controls', () => {
-    const html = renderPipHtml(19222)
-    assert.ok(html.includes('ws://127.0.0.1:19222/pip'))
+  test('renderPipHtml embeds native drag, binary canvas, profile badge, takeover shortcuts, and self-heal close', () => {
+    const html = renderPipHtml(19222, 'tok_abc')
+    assert.ok(html.includes('ws://127.0.0.1:19222/pip?token=tok_abc'))
     assert.ok(html.includes('pip-shell'))
     assert.ok(html.includes('btnAction'))
     assert.ok(html.includes('btnJump'))
@@ -218,6 +227,28 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.ok(html.includes('__onPipResize'))
     assert.ok(html.includes('white-space: pre-line'))
     assert.ok(html.includes("m.type === 'close'"))
+    assert.ok(html.includes('frameCanvas'))
+    assert.ok(html.includes('paintBinaryFrame'))
+    assert.ok(html.includes('profileBadge'))
+    assert.ok(html.includes('pipUserClose'))
+    assert.ok(html.includes('contextmenu'))
+    assert.ok(html.includes('focusForInput'))
+    assert.ok(html.includes('WS_MAX_FAILS'))
+
+    const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+    const packed = encodeBinaryPipFrame(
+      { tabId: 't1', width: 1280, height: 800, fps: 12, timestamp: 12345 },
+      jpegBytes.toString('base64')
+    )
+    const metaLen = packed.readUInt32BE(0)
+    const parsedMeta = JSON.parse(packed.subarray(4, 4 + metaLen).toString('utf8')) as {
+      tabId: string
+      width: number
+      height: number
+    }
+    assert.equal(parsedMeta.tabId, 't1')
+    assert.equal(parsedMeta.width, 1280)
+    assert.deepEqual(packed.subarray(4 + metaLen), jpegBytes)
   })
 
   test('MacOsPipManager aborts in-flight open when close() is called before spawn', async () => {
@@ -243,7 +274,7 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.equal(states.includes(true), false)
   })
 
-  test('LocalMcpBridge exposes 22 tools, HEAD /health & /pip-ui, chrome_close_tab, and WS upgrade', async () => {
+  test('LocalMcpBridge exposes 23 tools (including chrome_list_profiles & profile args), HEAD /health & /pip-ui, chrome_close_tab, and WS upgrade', async () => {
     const wsUpgrades: string[] = []
     const bridge = new LocalMcpBridge({
       listTools: () => worker.MCP_TOOLS,
@@ -263,13 +294,18 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
         wsUpgrades.push(ws.path)
         ws.close()
       },
+      onPipSocket: (ws) => {
+        wsUpgrades.push(ws.path)
+        ws.close()
+      },
       onLog: () => {}
     })
 
     const list = await bridge.handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
     const tools = (list.result as { tools: { name: string; inputSchema?: { properties?: Record<string, unknown> } }[] })
       .tools
-    assert.equal(tools.length, 22)
+    assert.equal(tools.length, 23)
+    assert.ok(tools.some((t) => t.name === 'chrome_list_profiles'))
     assert.ok(tools.some((t) => t.name === 'chrome_request_human'))
     assert.ok(tools.some((t) => t.name === 'chrome_set_viewport'))
     assert.ok(tools.some((t) => t.name === 'chrome_screenshot'))
@@ -279,6 +315,11 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.ok(tools.some((t) => t.name === 'chrome_finish_session'))
     const navTool = tools.find((t) => t.name === 'chrome_navigate')
     assert.ok(Boolean(navTool?.inputSchema?.properties?.tabId))
+    assert.ok(Boolean(navTool?.inputSchema?.properties?.profile))
+    const connectTool = tools.find((t) => t.name === 'chrome_connect')
+    assert.ok(Boolean(connectTool?.inputSchema?.properties?.profile))
+    const newTabTool = tools.find((t) => t.name === 'chrome_new_tab')
+    assert.ok(Boolean(newTabTool?.inputSchema?.properties?.profile))
 
     const shot = await bridge.handleRpc({
       jsonrpc: '2.0',
@@ -303,27 +344,396 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
       const headHealth = await fetch(`http://127.0.0.1:${testPort}/health`, { method: 'HEAD' })
       assert.equal(headHealth.status, 200)
 
-      const key = crypto.randomBytes(16).toString('base64')
-      const upgradeStatus = await new Promise<string>((resolve, reject) => {
-        const sock = net.createConnection({ host: '127.0.0.1', port: testPort }, () => {
-          sock.write(
-            `GET /ext HTTP/1.1\r\nHost: 127.0.0.1:${testPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
-          )
+      const rawUpgrade = (reqPath: string, origin: string) =>
+        new Promise<string>((resolve, reject) => {
+          const key = crypto.randomBytes(16).toString('base64')
+          const sock = net.createConnection({ host: '127.0.0.1', port: testPort }, () => {
+            sock.write(
+              `GET ${reqPath} HTTP/1.1\r\nHost: 127.0.0.1:${testPort}\r\nOrigin: ${origin}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+            )
+          })
+          let buf = ''
+          sock.on('data', (chunk) => {
+            buf += chunk.toString('utf8')
+            if (buf.includes('\r\n\r\n')) {
+              sock.destroy()
+              resolve(buf.split('\r\n')[0])
+            }
+          })
+          sock.on('error', reject)
         })
-        let buf = ''
-        sock.on('data', (chunk) => {
-          buf += chunk.toString('utf8')
-          if (buf.includes('\r\n\r\n')) {
-            sock.destroy()
-            resolve(buf.split('\r\n')[0])
-          }
-        })
-        sock.on('error', reject)
-      })
-      assert.ok(upgradeStatus.includes('101 Switching Protocols'))
+
+      // CSWSH protection: reject evil web origin on /ext and missing/invalid token on /pip
+      const evilExt = await rawUpgrade('/ext', 'https://evil.example')
+      assert.ok(evilExt.includes('403 Forbidden'), `expected 403 for evil /ext origin, got ${evilExt}`)
+
+      const badPipToken = await rawUpgrade('/pip?token=wrong', `http://127.0.0.1:${testPort}`)
+      assert.ok(badPipToken.includes('403 Forbidden'), `expected 403 for bad /pip token, got ${badPipToken}`)
+
+      const evilPipOrigin = await rawUpgrade(`/pip?token=${bridge.token}`, 'https://evil.example')
+      assert.ok(evilPipOrigin.includes('403 Forbidden'), `expected 403 for evil /pip origin, got ${evilPipOrigin}`)
+
+      // Valid chrome-extension:// origin on /ext and valid origin + token on /pip succeed
+      const okExt = await rawUpgrade('/ext', 'chrome-extension://abcdefghijklmnop')
+      assert.ok(okExt.includes('101 Switching Protocols'))
       assert.ok(wsUpgrades.includes('/ext'))
+
+      const okPip = await rawUpgrade(`/pip?token=${bridge.token}`, `http://127.0.0.1:${testPort}`)
+      assert.ok(okPip.includes('101 Switching Protocols'))
+      assert.ok(wsUpgrades.includes('/pip'))
     } finally {
       await bridge.stop()
     }
+  })
+
+  test('readLocalChromeProfiles parses Local State display names, extension status, and matches aliases', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-profiles-test-'))
+    const extPath = '/Users/bytedance/Documents/chrome-live-stage/chrome-extension'
+    try {
+      fs.writeFileSync(
+        path.join(tmpRoot, 'Local State'),
+        JSON.stringify({
+          profile: {
+            last_used: 'Default',
+            last_active_profiles: ['Default'],
+            info_cache: {
+              Default: {
+                name: '您的 Chrome',
+                is_using_default_name: true,
+                gaia_given_name: '钟',
+                gaia_name: '鑫志钟',
+                gaia_id: '106251227429784731346',
+                user_name: 'zhongxinzhi@bytedance.com',
+                active_time: 1796120223
+              },
+              'Profile 1': {
+                name: 'Tony',
+                is_using_default_name: false,
+                gaia_given_name: 'Tony',
+                gaia_name: 'Tony Z',
+                gaia_id: '115309500605208977949',
+                user_name: 'zhongxinzhi.zxz@gmail.com',
+                active_time: 1796117610
+              },
+              'Profile 2': {
+                name: 'z',
+                is_using_default_name: false,
+                gaia_given_name: 'z',
+                gaia_name: 'z goo',
+                gaia_id: '108847553981584473367',
+                user_name: 'superaione.a@gmail.com',
+                active_time: 1795436029
+              }
+            }
+          }
+        })
+      )
+      fs.mkdirSync(path.join(tmpRoot, 'Default'), { recursive: true })
+      fs.mkdirSync(path.join(tmpRoot, 'Profile 1'), { recursive: true })
+      fs.mkdirSync(path.join(tmpRoot, 'Profile 2'), { recursive: true })
+      fs.writeFileSync(
+        path.join(tmpRoot, 'Default', 'Secure Preferences'),
+        JSON.stringify({ extensions: { settings: { extA: { path: extPath, disable_reasons: [] } } } })
+      )
+      fs.writeFileSync(
+        path.join(tmpRoot, 'Profile 1', 'Secure Preferences'),
+        JSON.stringify({ extensions: { settings: { extA: { path: extPath, disable_reasons: [] } } } })
+      )
+      fs.writeFileSync(path.join(tmpRoot, 'Profile 2', 'Secure Preferences'), JSON.stringify({ extensions: { settings: {} } }))
+
+      const snap = readLocalChromeProfiles({ userDataDir: tmpRoot, extensionPath: extPath })
+      assert.equal(snap.lastUsedDirectory, 'Default')
+      assert.equal(snap.profiles.length, 3)
+
+      const def = matchChromeProfile('钟', snap.profiles)
+      assert.equal(def?.directory, 'Default')
+      assert.equal(def?.displayName, '钟')
+      assert.equal(def?.extensionInstalled, true)
+      assert.equal(def?.extensionEnabled, true)
+
+      const tonyByName = matchChromeProfile('tony', snap.profiles)
+      const tonyByDir = matchChromeProfile('Profile 1', snap.profiles)
+      const tonyByEmail = matchChromeProfile('zhongxinzhi.zxz@gmail.com', snap.profiles)
+      assert.equal(tonyByName?.directory, 'Profile 1')
+      assert.equal(tonyByDir?.directory, 'Profile 1')
+      assert.equal(tonyByEmail?.directory, 'Profile 1')
+      assert.equal(tonyByName?.extensionInstalled, true)
+
+      const zProf = matchChromeProfile('z', snap.profiles)
+      assert.equal(zProf?.directory, 'Profile 2')
+      assert.equal(zProf?.extensionInstalled, false)
+
+      assert.equal(isAutoProfileQuery('auto'), true)
+      assert.equal(isAutoProfileQuery('当前'), true)
+      assert.equal(isAutoProfileQuery('Tony'), false)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('ChromeExtensionBridge keeps multiple profiles connected simultaneously, follows focus/front window, and isolates events', async () => {
+    const localProfiles: ChromeProfileInfo[] = [
+      {
+        directory: 'Default',
+        displayName: '钟',
+        name: '您的 Chrome',
+        gaiaName: '鑫志钟',
+        gaiaGivenName: '钟',
+        email: 'zhongxinzhi@bytedance.com',
+        gaiaId: 'gaia_default',
+        shortcutName: '',
+        activeTime: 200,
+        lastUsed: true,
+        lastActive: true,
+        extensionInstalled: true,
+        extensionEnabled: true
+      },
+      {
+        directory: 'Profile 1',
+        displayName: 'Tony',
+        name: 'Tony',
+        gaiaName: 'Tony Z',
+        gaiaGivenName: 'Tony',
+        email: 'zhongxinzhi.zxz@gmail.com',
+        gaiaId: 'gaia_tony',
+        shortcutName: '',
+        activeTime: 100,
+        lastUsed: false,
+        lastActive: false,
+        extensionInstalled: true,
+        extensionEnabled: true
+      }
+    ]
+
+    function makeFakeSocket(tabs: { id: string; title: string; url: string; windowId?: number; active?: boolean }[]) {
+      let onMsg: ((raw: string) => void) | null = null
+      let onClose: (() => void) | null = null
+      const ws = {
+        open: true,
+        closedCount: 0,
+        sendJson: (obj: unknown) => {
+          const payload = obj as Record<string, unknown>
+          if (payload.action === 'listTabs') {
+            onMsg?.(JSON.stringify({ type: 'reply', reqId: payload.reqId, ok: true, result: { tabs } }))
+          }
+        },
+        onMessage: (cb: (raw: string) => void) => {
+          onMsg = cb
+        },
+        onClose: (cb: () => void) => {
+          onClose = cb
+        },
+        close: () => {
+          if (!ws.open) return
+          ws.open = false
+          ws.closedCount += 1
+          onClose?.()
+        },
+        emit: (msg: Record<string, unknown>) => onMsg?.(JSON.stringify(msg))
+      }
+      return ws
+    }
+
+    const tabsEvents: string[] = []
+    const cdpEvents: string[] = []
+    const bridge = new ChromeExtensionBridge({
+      resolveProfile: ({ email, gaiaId }) => {
+        const hit = localProfiles.find((p) => (gaiaId && p.gaiaId === gaiaId) || (email && p.email === email))
+        return hit ? { profileDir: hit.directory, profileName: hit.displayName, email: hit.email, gaiaId: hit.gaiaId } : null
+      },
+      onConnected: () => {},
+      onDisconnected: () => {},
+      onTabsChanged: (_tabs, client) => tabsEvents.push(client.profileDir || client.connId),
+      onFocusTab: () => {},
+      onCdpEvent: (tabId) => cdpEvents.push(tabId),
+      onTabDetached: () => {}
+    })
+
+    const wsDefault = makeFakeSocket([
+      { id: '10', title: 'Work', url: 'https://bytedance.net/work', windowId: 1001, active: true }
+    ])
+    const wsTony = makeFakeSocket([
+      { id: '20', title: 'Gmail', url: 'https://mail.google.com/tony', windowId: 2002, active: true }
+    ])
+
+    bridge.attachSocket(wsDefault as unknown as SimpleWsClient)
+    wsDefault.emit({
+      type: 'hello',
+      clientId: 'cid_default',
+      profile: { email: 'zhongxinzhi@bytedance.com', gaiaId: 'gaia_default' },
+      windows: { windowIds: [1001], focusedWindowId: null, hasFocusedWindow: false, lastFocusedAt: 1000, lastActiveAt: 1000 },
+      browserVersion: 'Chrome/149',
+      extVersion: '0.3.2',
+      capabilities: { scripting: true, multiProfile: true },
+      tabs: [{ id: '10', title: 'Work', url: 'https://bytedance.net/work', type: 'page', windowId: 1001, active: true }]
+    })
+
+    bridge.attachSocket(wsTony as unknown as SimpleWsClient)
+    wsTony.emit({
+      type: 'hello',
+      clientId: 'cid_tony',
+      profile: { email: 'zhongxinzhi.zxz@gmail.com', gaiaId: 'gaia_tony' },
+      windows: { windowIds: [2002], focusedWindowId: null, hasFocusedWindow: false, lastFocusedAt: 2000, lastActiveAt: 2000 },
+      browserVersion: 'Chrome/149',
+      extVersion: '0.3.2',
+      capabilities: { scripting: true, multiProfile: true },
+      tabs: [{ id: '20', title: 'Gmail', url: 'https://mail.google.com/tony', type: 'page', windowId: 2002, active: true }]
+    })
+
+    // Both sockets must remain open (no ping-pong eviction!)
+    assert.equal(wsDefault.open, true)
+    assert.equal(wsTony.open, true)
+    assert.equal(bridge.clientCount, 2)
+
+    // Frontmost window = Tony (2002) -> selects Tony
+    const bestTony = bridge.selectBestClient({
+      frontWindow: { windowId: 2002, windowTitle: 'Gmail', activeTabTitle: 'Gmail', activeTabUrl: 'https://mail.google.com/tony' },
+      localProfiles
+    })
+    assert.equal(bestTony?.profileDir, 'Profile 1')
+    assert.equal((await bridge.listTabs())[0].id, '20')
+
+    // Non-active Default sending tabs_changed / cdp_event must NOT leak into Tony's session
+    wsDefault.emit({ type: 'tabs_changed', tabs: [{ id: '10', title: 'Work 2', url: 'https://bytedance.net/work', type: 'page' }] })
+    wsDefault.emit({ type: 'cdp_event', tabId: '10', method: 'Page.loadEventFired', params: {} })
+    assert.equal(tabsEvents.length, 0)
+    assert.equal(cdpEvents.length, 0)
+
+    // Frontmost window = Default (1001) -> selects Default
+    const bestDefault = bridge.selectBestClient({
+      frontWindow: { windowId: 1001, windowTitle: 'Work', activeTabTitle: 'Work', activeTabUrl: 'https://bytedance.net/work' },
+      localProfiles
+    })
+    assert.equal(bestDefault?.profileDir, 'Default')
+    assert.equal((await bridge.listTabs())[0].id, '10')
+
+    // Without frontWindow, focus_changed on Tony wins over Default
+    wsTony.emit({
+      type: 'focus_changed',
+      windows: { windowIds: [2002], focusedWindowId: 2002, hasFocusedWindow: true, lastFocusedAt: 5000, lastActiveAt: 5000 }
+    })
+    const bestByFocus = bridge.selectBestClient({ frontWindow: null, localProfiles })
+    assert.equal(bestByFocus?.profileDir, 'Profile 1')
+
+    // Explicit lookup by alias "Tony" / "Profile 1" / "钟"
+    assert.equal(bridge.findClientByProfile('Tony', localProfiles)?.profileDir, 'Profile 1')
+    assert.equal(bridge.findClientByProfile('钟', localProfiles)?.profileDir, 'Default')
+
+    // Same-profile reconnect closes ONLY the old Tony socket, keeping Default alive
+    const wsTony2 = makeFakeSocket([
+      { id: '21', title: 'Gmail Reconnected', url: 'https://mail.google.com/tony', windowId: 2002, active: true }
+    ])
+    bridge.attachSocket(wsTony2 as unknown as SimpleWsClient)
+    wsTony2.emit({
+      type: 'hello',
+      clientId: 'cid_tony',
+      profile: { email: 'zhongxinzhi.zxz@gmail.com', gaiaId: 'gaia_tony' },
+      windows: { windowIds: [2002], focusedWindowId: null, hasFocusedWindow: false, lastFocusedAt: 0, lastActiveAt: 0 },
+      browserVersion: 'Chrome/149',
+      extVersion: '0.3.2',
+      capabilities: { scripting: true, multiProfile: true },
+      tabs: [{ id: '21', title: 'Gmail Reconnected', url: 'https://mail.google.com/tony', type: 'page', windowId: 2002, active: true }]
+    })
+    assert.equal(wsTony.open, false)
+    assert.equal(wsTony2.open, true)
+    assert.equal(wsDefault.open, true)
+    assert.equal(bridge.clientCount, 2)
+
+    bridge.close()
+    assert.equal(bridge.connected, false)
+  })
+
+  test('stage.launchChrome refuses to spawn empty isolated profile when chromeProfileDir is unset', async () => {
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own', 'notifications:show'],
+      settings: {
+        cdpPort: 29999,
+        mcpPort: 29452,
+        autoDiscover: false,
+        chromeProfileDir: ''
+      }
+    })
+    const w = await mountWorker(worker, { host })
+    let caughtError = ''
+    try {
+      await w.request('stage.launchChrome', { url: 'https://example.com' })
+    } catch (err) {
+      caughtError = err instanceof Error ? err.message : String(err)
+    }
+    assert.ok(caughtError.includes('已阻止自动创建临时资料目录'), `expected guard message, got: ${caughtError}`)
+    await w.deactivate()
+  })
+
+  test('ChromeExtensionBridge deduplicates overlapping anonymous ghost sockets and flags extVersion drift', () => {
+    function makeSocket() {
+      let onMsg: ((raw: string) => void) | null = null
+      let onClose: (() => void) | null = null
+      const sent: unknown[] = []
+      const ws = {
+        open: true,
+        sent,
+        sendJson: (v: unknown) => sent.push(v),
+        onMessage: (cb: (raw: string) => void) => {
+          onMsg = cb
+        },
+        onClose: (cb: () => void) => {
+          onClose = cb
+        },
+        close: () => {
+          if (!ws.open) return
+          ws.open = false
+          onClose?.()
+        },
+        emit: (msg: Record<string, unknown>) => onMsg?.(JSON.stringify(msg))
+      }
+      return ws
+    }
+
+    const bridge = new ChromeExtensionBridge({
+      expectedExtVersion: '0.3.3',
+      onConnected: () => {},
+      onDisconnected: () => {},
+      onTabsChanged: () => {},
+      onFocusTab: () => {},
+      onCdpEvent: () => {},
+      onTabDetached: () => {}
+    })
+
+    const oldSock = makeSocket()
+    const newSock = makeSocket()
+    const sharedTabs = [
+      { id: '100', title: 'A', url: 'https://a.example', type: 'page', windowId: 501 },
+      { id: '101', title: 'B', url: 'https://b.example', type: 'page', windowId: 501 }
+    ]
+
+    bridge.attachSocket(oldSock as unknown as SimpleWsClient)
+    oldSock.emit({
+      type: 'hello',
+      extVersion: '0.3.2',
+      capabilities: { scripting: true, multiProfile: true },
+      tabs: sharedTabs
+    })
+    assert.equal(bridge.clientCount, 1)
+    assert.equal(bridge.getConnectedProfileSummaries()[0].needsRefresh, true)
+
+    // Ping keepalive gets immediate pong
+    oldSock.emit({ type: 'ping', ts: 1 })
+    assert.ok(oldSock.sent.some((m) => (m as { type?: string }).type === 'pong'))
+
+    // Same profile reconnects anonymously (no email/profileDir/clientId), overlapping tabs/windowId deduplicates old socket!
+    bridge.attachSocket(newSock as unknown as SimpleWsClient)
+    newSock.emit({
+      type: 'hello',
+      clientId: 'cid_fresh',
+      extVersion: '0.3.3',
+      capabilities: { scripting: true, multiProfile: true, syncTabUi: true },
+      tabs: sharedTabs
+    })
+    assert.equal(oldSock.open, false)
+    assert.equal(newSock.open, true)
+    assert.equal(bridge.clientCount, 1)
+    assert.equal(bridge.getConnectedProfileSummaries()[0].needsRefresh, false)
+
+    bridge.close()
   })
 })

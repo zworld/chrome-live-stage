@@ -3,22 +3,30 @@
 <head>
   <meta charset="UTF-8" />
   <style>
-    body { width: 268px; margin: 0; padding: 12px; font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 12px; color: #111827; background: #fff; }
+    body { width: 280px; margin: 0; padding: 12px; font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 12px; color: #111827; background: #fff; }
     h1 { font-size: 13px; margin: 0 0 6px; display: flex; align-items: center; gap: 6px; }
+    .ver { margin-left: auto; font-size: 10px; font-weight: 500; color: #6b7280; background: #f3f4f6; padding: 1px 6px; border-radius: 999px; }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: #9ca3af; display: inline-block; }
     .dot.on { background: #10b981; box-shadow: 0 0 6px rgba(16,185,129,0.7); }
     .status { font-size: 11px; color: #4b5563; margin-bottom: 10px; line-height: 1.4; }
+    .label { font-size: 10.5px; color: #6b7280; margin: 6px 0 4px; }
     .row { display: flex; gap: 6px; margin-bottom: 8px; }
-    input { flex: 1; padding: 5px 8px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 12px; }
+    input { flex: 1; padding: 5px 8px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 12px; min-width: 0; }
     button { width: 100%; padding: 7px 10px; border-radius: 7px; border: 1px solid #d1d5db; background: #f9fafb; font-size: 12px; font-weight: 600; cursor: pointer; }
     button.primary { background: #111827; color: #fff; border-color: #111827; margin-bottom: 6px; }
     button:hover { opacity: 0.9; }
   </style>
 </head>
 <body>
-  <h1><span id="dot" class="dot"></span>Chrome Live Stage Bridge</h1>
+  <h1><span id="dot" class="dot"></span>Chrome Live Stage <span id="ver" class="ver">v0.3.3</span></h1>
   <div id="status" class="status">检查连接中…</div>
-  <button id="btnAttach" class="primary">📌 将当前标签页投屏到 Orca 小屏</button>
+  <button id="btnAttach" class="primary">📌 将当前标签页投屏到 Orca 悬浮窗</button>
+  <div class="label">当前资料名称（未开同步时可手动标记，如 Tony / 钟）</div>
+  <div class="row">
+    <input id="labelInput" type="text" placeholder="自动识别或输入资料名" maxlength="32" />
+    <button id="btnSaveLabel" style="width:auto;">保存</button>
+  </div>
+  <div class="label">Orca 本地桥接端口</div>
   <div class="row">
     <input id="portInput" type="number" value="19222" min="1024" max="65535" />
     <button id="btnReconnect" style="width:auto;">重连</button>

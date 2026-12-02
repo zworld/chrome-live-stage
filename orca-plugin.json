@@ -3,7 +3,7 @@
   "id": "chrome-live-stage",
   "name": "Chrome Live Stage",
   "version": "0.3.0",
-  "description": "在 macOS 全局置顶可拖拽悬浮小窗实时直播并双向操控真实 Google Chrome（仅在 AI 操作时弹出、完工自动关闭），支持 Codex 极简流光多窗、主 Chrome MV3 扩展零重启直连、标签识别标记、人机接管交还与 22 工具跨 Agent MCP 桥接。",
+  "description": "在 macOS 全局置顶可拖拽悬浮小窗实时直播并双向操控真实 Google Chrome（仅在 AI 操作时弹出、完工自动关闭），支持 Codex 极简流光多窗、主 Chrome MV3 多资料零重启直连、标签识别标记、人机接管交还与 23 工具跨 Agent MCP 桥接。",
   "author": {
     "name": "zworld",
     "url": "https://github.com/zworld"
@@ -86,8 +86,8 @@
       },
       {
         "key": "chromeProfileDir",
-        "title": "专用 Chrome 登录态目录（可选）",
-        "description": "一键启动 Chrome 时使用的持久化用户数据目录，留空则默认使用 ~/.orca-chrome-stage-profile。",
+        "title": "独立隔离 Chrome 资料目录（仅显式指定时使用）",
+        "description": "默认优先直连主 Chrome 已登录账号资料，绝不自动另开空白窗口；仅当你显式启动隔离调试 Chrome 时使用此目录。",
         "type": "string",
         "default": "",
         "placeholder": "~/.orca-chrome-stage-profile"

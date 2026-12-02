@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -12,9 +13,19 @@ import {
   probeCdpPort,
   stripOrcaTitlePrefix
 } from './cdp-client'
-import { ChromeExtensionBridge } from './extension-bridge'
+import {
+  detectFrontmostChromeWindow,
+  formatProfileLabel,
+  isAutoProfileQuery,
+  matchChromeProfile,
+  openRealChromeProfile,
+  readLocalChromeProfiles,
+  readLocalChromeProfilesAsync,
+  type ChromeProfileInfo
+} from './chrome-profiles'
+import { ChromeExtensionBridge, type ExtensionClientInfo } from './extension-bridge'
 import { LocalMcpBridge, type McpRichContentResult, type McpToolDef } from './mcp-server'
-import { MacOsPipManager } from './pip-window'
+import { encodeBinaryPipFrame, MacOsPipManager } from './pip-window'
 import type {
   ActionLogEntry,
   AiCursorPayload,
@@ -99,25 +110,46 @@ export function stepsToPlaywrightScript(name: string, steps: RecordedStep[]): st
 export const MCP_TOOLS: McpToolDef[] = [
   {
     name: 'chrome_status',
-    description: '获取 Chrome Live Stage 连接状态（含主 Chrome 扩展/CDP 模式、悬浮窗状态）、当前视口、活跃标签页、AI 接管状态与错误计数。',
+    description:
+      '获取 Chrome Live Stage 连接状态（含主 Chrome 扩展/CDP 模式、当前选中的 Chrome 资料/账号、已连接资料列表、悬浮窗状态）、当前视口、活跃标签页、AI 接管状态与错误计数。',
+    inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'chrome_list_profiles',
+    description:
+      '列出本机所有 Chrome 资料（含显示名、目录名、Google 账号邮箱、是否上次使用、扩展安装/在线状态与当前选中状态），便于按资料名称或目录切换。',
     inputSchema: { type: 'object', properties: {} }
   },
   {
     name: 'chrome_connect',
-    description: '自动连接已运行的 Chrome（优先主 Chrome MV3 扩展，其次 CDP 端口 / DevToolsActivePort）；若未运行且 launchIfMissing=true，则启动持久化登录态 Chrome。',
+    description:
+      '连接真实 Chrome：未指定 profile 时自动跟随用户当前正在使用的 Chrome 资料（优先当前前台 Chrome 窗口/最近焦点窗口/上次使用资料），不再自动另开空白未登录 Chrome；指定 profile（如 "Tony"、"Profile 1"、"钟"、"Default" 或邮箱）时稳定落到该资料；传 profile="auto" 恢复自动跟随。',
     inputSchema: {
       type: 'object',
       properties: {
+        profile: {
+          type: 'string',
+          description: '可选：Chrome 资料显示名、目录名或邮箱（如 "Tony"、"Profile 1"、"钟"、"Default"）；传 "auto" 恢复自动跟随当前窗口'
+        },
         port: { type: 'integer' },
         launchIfMissing: { type: 'boolean' },
-        url: { type: 'string' }
+        url: { type: 'string' },
+        isolatedProfile: {
+          type: 'boolean',
+          description: '仅在明确需要独立空白调试资料目录时设为 true，默认 false'
+        }
       }
     }
   },
   {
     name: 'chrome_list_tabs',
-    description: '列出当前真实 Chrome 中所有可操作的网页标签页。',
-    inputSchema: { type: 'object', properties: {} }
+    description: '列出当前（或指定 profile）真实 Chrome 中所有可操作的网页标签页。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profile: { type: 'string', description: '可选：指定 Chrome 资料名、目录名或邮箱' }
+      }
+    }
   },
   {
     name: 'chrome_switch_tab',
@@ -130,10 +162,13 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'chrome_new_tab',
-    description: '在真实 Chrome 中新建标签页并自动在 Orca 小屏显示。',
+    description: '在当前正在使用的（或指定 profile 的）真实 Chrome 中新建标签页并自动在 Orca 小屏显示。',
     inputSchema: {
       type: 'object',
-      properties: { url: { type: 'string' } }
+      properties: {
+        url: { type: 'string' },
+        profile: { type: 'string', description: '可选：指定 Chrome 资料名、目录名或邮箱（省略则跟随当前正在使用的 Chrome）' }
+      }
     }
   },
   {
@@ -151,6 +186,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         tabId: { type: 'string', description: '可选：先切换到该标签页再执行' },
+        profile: { type: 'string', description: '可选：指定 Chrome 资料名、目录名或邮箱' },
         url: { type: 'string' },
         action: { type: 'string', enum: ['goto', 'back', 'forward', 'reload'] }
       }
@@ -330,6 +366,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let chromeProfileDir = typeof settings.chromeProfileDir === 'string' ? settings.chromeProfileDir : ''
 
   const extensionPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../chrome-extension')
+  let expectedExtVersion = '0.3.3'
+  try {
+    const manifestJson = JSON.parse(fs.readFileSync(path.join(extensionPath, 'manifest.json'), 'utf8')) as {
+      version?: string
+    }
+    if (typeof manifestJson.version === 'string' && manifestJson.version.trim()) {
+      expectedExtVersion = manifestJson.version.trim()
+    }
+  } catch {
+    // fallback to default expectedExtVersion
+  }
+  const isTestEnv = Boolean(process.env.NODE_TEST_CONTEXT || process.env.ORCA_PLUGIN_TEST)
+
+  // Orca sidebar panel contribution was removed (pure floating PiP UX): avoid wasting CPU/IPC
+  // posting 210KB frames/state to a nonexistent panel outside test runs.
+  function postPanel(event: string, payload: unknown): void {
+    if (!isTestEnv) return
+    orca.panels.post(event, payload)
+  }
 
   let tabs: ChromeTabInfo[] = []
   let actions: ActionLogEntry[] = []
@@ -372,17 +427,60 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  function broadcastPipFrame(frame: FramePayload): void {
+    if (pipClients.size === 0) return
+    let binBuf: Buffer | null = null
+    let jsonFallback: string | null = null
+    for (const c of pipClients) {
+      if (!c.open) {
+        pipClients.delete(c)
+        continue
+      }
+      if (typeof c.sendBinary === 'function') {
+        if (!binBuf) {
+          binBuf = encodeBinaryPipFrame(
+            {
+              tabId: frame.tabId,
+              width: frame.width,
+              height: frame.height,
+              fps: frame.fps,
+              timestamp: frame.timestamp
+            },
+            frame.data
+          )
+        }
+        c.sendBinary(binBuf)
+      } else {
+        if (!jsonFallback) jsonFallback = JSON.stringify({ type: 'frame', frame })
+        c.sendText(jsonFallback)
+      }
+    }
+  }
+
   const pipManager = new MacOsPipManager({
     onStateChange: (open) => {
       state.pipOpen = open
       if (!open) {
         state.pipPinned = false
         cancelAutoClose()
+        if (pipClients.size === 0 && cdp.isStreaming) {
+          state.streaming = false
+          state.fps = 0
+          void cdp.stopScreencast().catch(() => {})
+        }
+        // If user closed the native PiP window while AI is idle, release debug banner & tab markers cleanly.
+        if (!shuttingDown && !state.aiBusy && !state.humanRequestReason && state.operatedTabIds.length > 0) {
+          void releaseOperatedTab(undefined, true).catch(() => {})
+          return
+        }
       }
       pushState()
     },
     onLog: (msg) => orca.log(msg)
   })
+
+  let pinnedProfile: string | null = null
+  let lastStatusBarKey = ''
 
   const state: StageState = {
     connected: false,
@@ -391,8 +489,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     cdpSource: null,
     extensionConnected: false,
     extensionNeedsRefresh: false,
+    expectedExtVersion,
     extensionPath,
     browserVersion: null,
+    activeProfileDir: null,
+    activeProfileName: null,
+    activeProfileEmail: null,
+    pinnedProfile: null,
+    connectedProfiles: [],
     mcpUrl: `http://127.0.0.1:${mcpPort}/mcp`,
     mcpListening: false,
     pipOpen: false,
@@ -423,8 +527,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   function pushState(): void {
-    const snap = { ...state, operatedTabIds: [...state.operatedTabIds] }
-    orca.panels.post('stage.state', snap)
+    const snap = {
+      ...state,
+      operatedTabIds: [...state.operatedTabIds],
+      connectedProfiles: state.connectedProfiles.map((p) => ({ ...p }))
+    }
+    postPanel('stage.state', snap)
     broadcastPip({ type: 'state', state: snap })
     void updateStatusBar()
   }
@@ -441,7 +549,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
     const payload = { tabs: cleaned, activeTabId: state.activeTabId, operatedTabIds: [...state.operatedTabIds] }
-    orca.panels.post('stage.tabs', payload)
+    postPanel('stage.tabs', payload)
     broadcastPip({ type: 'tabs', ...payload })
   }
 
@@ -456,19 +564,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     if (state.cdpSource === 'extension' && extBridge.connected) {
-      const usedScripting = extBridge.hasScripting ? await extBridge.setTabMarkers(unique, mode) : false
+      let usedScripting = false
+      if (extBridge.hasScripting) {
+        usedScripting = await extBridge.syncTabUi(unique, mode)
+      } else {
+        await extBridge.setTabGroup(unique, mode).catch(() => {})
+      }
       if (!usedScripting) {
         if (mode !== 'clear') {
-          // Older unrefreshed extension without chrome.scripting:
-          // NEVER steal the single chrome.debugger away from the active tab for background tabs.
-          // Background tabs receive their marker automatically when switched to.
           if (state.activeTabId && unique.includes(state.activeTabId) && cdp.isAttached) {
             await cdp.setTabVisualMarker(mode).catch(() => {})
           }
         } else {
-          // Clearing markers: clear the currently attached active tab first, then serially clear
-          // any remaining marked tabs. If another tab stays active after a single-tab clear,
-          // restore full attachment (domains + screencast) on that active tab.
           const stayActiveId = state.activeTabId && !unique.includes(state.activeTabId) ? state.activeTabId : null
           const ordered = state.activeTabId && unique.includes(state.activeTabId)
             ? [state.activeTabId, ...unique.filter((id) => id !== state.activeTabId)]
@@ -486,12 +593,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           if (stayActiveId && switchedAway) {
             const stayTab = tabs.find((x) => x.id === stayActiveId)
             if (stayTab) {
-              await cdp.attachToTab(stayTab, state.streamPreset).catch(() => {})
+              await cdp.attachToTab(stayTab, state.streamPreset, { startStream: pipClients.size > 0 }).catch(() => {})
             }
           }
         }
       }
-      await extBridge.setTabGroup(unique, mode).catch(() => {})
       return
     }
 
@@ -517,7 +623,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const f = tabFrames.get(id)
       if (!f) continue
       const thumb = { tabId: id, data: f.data, width: f.width, height: f.height, timestamp: f.timestamp }
-      orca.panels.post('stage.tabThumb', thumb)
+      postPanel('stage.tabThumb', thumb)
       broadcastPip({ type: 'tabThumb', thumb })
     }
   }
@@ -615,6 +721,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       state.streaming = false
       state.fps = 0
       state.pipPinned = false
+      pinnedProfile = null
+      state.pinnedProfile = null
       state.consoleErrorCount = 0
       state.networkErrorCount = 0
       consoleLogs = []
@@ -672,12 +780,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       height: frame.height,
       timestamp: frame.timestamp
     }
-    orca.panels.post('stage.tabThumb', thumb)
+    postPanel('stage.tabThumb', thumb)
     broadcastPip({ type: 'tabThumb', thumb })
   }
 
   async function updateStatusBar(): Promise<void> {
     try {
+      const chromeLabel =
+        state.cdpSource === 'extension'
+          ? state.activeProfileName
+            ? `主Chrome(${state.activeProfileName})`
+            : '主Chrome'
+          : 'Chrome'
+      const refreshMark = state.extensionNeedsRefresh ? ' ↻' : ''
       const text = state.humanRequestReason
         ? 'Chrome: 等待人工协助'
         : state.aiPaused
@@ -687,22 +802,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             : state.aiBusy
               ? 'Chrome: AI 操作中'
               : state.connected
-                ? `${state.cdpSource === 'extension' ? '主Chrome' : 'Chrome'}: ${state.activeTitle ? state.activeTitle.slice(0, 12) : '已连'}`
+                ? `${chromeLabel}${refreshMark}: ${state.activeTitle ? state.activeTitle.slice(0, 12) : '已连'}`
                 : 'Chrome: 未连接'
-      const tone = state.humanRequestReason || state.aiPaused
+      const tone = state.humanRequestReason || state.aiPaused || state.extensionNeedsRefresh
         ? 'warning'
         : state.recording
           ? 'danger'
           : state.connected
             ? 'success'
             : 'neutral'
+      const tooltip = state.connected
+        ? `已连接 ${state.browserVersion || 'Chrome'} · ${state.fps}fps · MCP ${state.mcpUrl}${state.extensionNeedsRefresh ? `（检测到扩展版本旧于 v${expectedExtVersion}，请在 chrome://extensions 点刷新 ↻）` : ''}`
+        : 'Chrome Live Stage — 点击连接真实 Chrome'
+      const statusKey = `${text}|${tone}|${tooltip}`
+      if (statusKey === lastStatusBarKey) return
+      lastStatusBarKey = statusKey
       await orca.host.call('statusBar.update', {
         id: 'chrome-status',
         text,
         tone,
-        tooltip: state.connected
-          ? `已连接 ${state.browserVersion || 'Chrome'} · ${state.fps}fps · MCP ${state.mcpUrl}`
-          : 'Chrome Live Stage — 点击连接真实 Chrome'
+        tooltip
       })
     } catch {
       // ignore in headless/test host
@@ -726,7 +845,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     if (typeof durationMs === 'number') entry.durationMs = durationMs
     actions = [entry, ...actions].slice(0, MAX_LOG_ITEMS)
-    orca.panels.post('stage.action', entry)
+    postPanel('stage.action', entry)
   }
 
   function appendRecordedStep(step: Omit<RecordedStep, 'id' | 'timestamp'>): void {
@@ -738,7 +857,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     recordedSteps = [...recordedSteps, item].slice(-200)
     state.recordedCount = recordedSteps.length
-    orca.panels.post('stage.recorded', { steps: recordedSteps })
+    postPanel('stage.recorded', { steps: recordedSteps })
     pushState()
   }
 
@@ -760,7 +879,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       timestamp: Date.now()
     }
     if (box) payload.box = box
-    orca.panels.post('stage.aiCursor', payload)
+    postPanel('stage.aiCursor', payload)
     broadcastPip({ type: 'aiCursor', cursor: payload })
   }
 
@@ -770,7 +889,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const snap = await cdp.getPageSnapshot(45)
       overlayElements = snap.elements
       if (state.overlayEnabled) {
-        orca.panels.post('stage.overlay', {
+        postPanel('stage.overlay', {
           elements: overlayElements,
           viewportWidth: snap.viewport.width,
           viewportHeight: snap.viewport.height
@@ -791,8 +910,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       state.viewportHeight = frame.height
       state.fps = frame.fps
       state.streaming = true
-      orca.panels.post('stage.frame', tagged)
-      broadcastPip({ type: 'frame', frame: tagged })
+      postPanel('stage.frame', tagged)
+      broadcastPipFrame(tagged)
       if (tid) {
         cacheAndBroadcastTabThumb(tid, tagged)
       }
@@ -803,13 +922,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         state.consoleErrorCount += 1
         pushState()
       }
-      orca.panels.post('stage.console', entry)
+      postPanel('stage.console', entry)
     },
     onNetworkError: (entry) => {
       networkErrors = [entry, ...networkErrors].slice(0, MAX_LOG_ITEMS)
       state.networkErrorCount += 1
       pushState()
-      orca.panels.post('stage.network', entry)
+      postPanel('stage.network', entry)
     },
     onNavigation: (url, title) => {
       state.activeUrl = url
@@ -857,30 +976,267 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     onLog: (msg) => orca.log(msg)
   })
 
+  function resolveProfileForExtension(info: {
+    email: string
+    gaiaId: string
+    clientId: string
+    customLabel?: string
+    tabs: ChromeTabInfo[]
+  }): { profileDir: string | null; profileName: string; email?: string; gaiaId?: string } | null {
+    const snap = readLocalChromeProfiles({ extensionPath })
+    if (snap.profiles.length === 0) return null
+    let matched: ChromeProfileInfo | null = null
+    if (info.gaiaId) {
+      matched = snap.profiles.find((p) => p.gaiaId && p.gaiaId === info.gaiaId) || null
+    }
+    if (!matched && info.email) {
+      const lower = info.email.toLowerCase()
+      matched = snap.profiles.find((p) => p.email && p.email.toLowerCase() === lower) || null
+    }
+    if (!matched && info.customLabel) {
+      matched = matchChromeProfile(info.customLabel, snap.profiles)
+    }
+    if (!matched) return null
+    return {
+      profileDir: matched.directory,
+      profileName: matched.displayName,
+      email: matched.email || undefined,
+      gaiaId: matched.gaiaId || undefined
+    }
+  }
+
+  function formatExtensionBrowserVersion(client: ExtensionClientInfo): string {
+    const label = client.profileName || client.profileDir || client.email
+    if (!label) return client.browserVersion
+    if (client.browserVersion.includes(label)) return client.browserVersion
+    return `${client.browserVersion} · ${label}`
+  }
+
+  function inferLegacyClientProfiles(
+    localProfiles: ChromeProfileInfo[],
+    frontWindow: Awaited<ReturnType<typeof detectFrontmostChromeWindow>>
+  ): void {
+    const clients = extBridge.listClients()
+    const unassigned = clients.filter((c) => !c.profileDir)
+    if (unassigned.length === 0 || localProfiles.length === 0) return
+
+    const assignedDirs = new Set(
+      clients.map((c) => c.profileDir?.toLowerCase()).filter((x): x is string => Boolean(x))
+    )
+    const availableLocal = localProfiles.filter(
+      (p) => p.extensionInstalled && p.extensionEnabled && !assignedDirs.has(p.directory.toLowerCase())
+    )
+    if (availableLocal.length === 0) return
+
+    // 1. If a legacy client owns the frontmost Chrome window, associate it with Local State's last_used (or highest activeTime) available profile
+    if (frontWindow) {
+      const wantUrl = frontWindow.activeTabUrl.trim().replace(/\/+$/, '')
+      const frontClient = unassigned.find(
+        (c) =>
+          c.windowIds.includes(frontWindow.windowId) ||
+          (wantUrl && c.tabs.some((t) => t.url.trim().replace(/\/+$/, '') === wantUrl))
+      )
+      const preferredLocal =
+        availableLocal.find((p) => p.lastUsed) ||
+        [...availableLocal].sort((a, b) => b.activeTime - a.activeTime)[0]
+      if (frontClient && preferredLocal) {
+        extBridge.annotateClientProfile(frontClient.connId, {
+          profileDir: preferredLocal.directory,
+          profileName: preferredLocal.displayName,
+          email: preferredLocal.email || undefined,
+          gaiaId: preferredLocal.gaiaId || undefined
+        })
+        assignedDirs.add(preferredLocal.directory.toLowerCase())
+      }
+    }
+
+    // 2. Remaining installed-profile elimination (does NOT require lastActive, which Chrome often omits for secondary profiles!)
+    const stillUnassigned = extBridge
+      .listClients()
+      .filter((c) => !c.profileDir)
+      .sort((a, b) => (b.lastFocusedAt || b.lastActiveAt) - (a.lastFocusedAt || a.lastActiveAt))
+    const remainingInstalled = localProfiles
+      .filter((p) => p.extensionInstalled && p.extensionEnabled && !assignedDirs.has(p.directory.toLowerCase()))
+      .sort((a, b) => {
+        if (a.lastUsed !== b.lastUsed) return a.lastUsed ? -1 : 1
+        if (a.lastActive !== b.lastActive) return a.lastActive ? -1 : 1
+        return b.activeTime - a.activeTime
+      })
+
+    if (stillUnassigned.length === 1 && remainingInstalled.length === 1) {
+      const target = remainingInstalled[0]
+      extBridge.annotateClientProfile(stillUnassigned[0].connId, {
+        profileDir: target.directory,
+        profileName: target.displayName,
+        email: target.email || undefined,
+        gaiaId: target.gaiaId || undefined
+      })
+    } else if (stillUnassigned.length > 0 && remainingInstalled.length > 0 && stillUnassigned.length === remainingInstalled.length) {
+      for (let i = 0; i < stillUnassigned.length; i++) {
+        const target = remainingInstalled[i]
+        extBridge.annotateClientProfile(stillUnassigned[i].connId, {
+          profileDir: target.directory,
+          profileName: target.displayName,
+          email: target.email || undefined,
+          gaiaId: target.gaiaId || undefined
+        })
+      }
+    }
+  }
+
+  function syncExtensionProfileState(): void {
+    state.extensionConnected = extBridge.connected
+    state.connectedProfiles = extBridge.getConnectedProfileSummaries()
+    state.pinnedProfile = pinnedProfile
+    const active = extBridge.getActiveClient()
+    if (state.cdpSource === 'extension' && active) {
+      state.extensionNeedsRefresh = active.needsRefresh || state.connectedProfiles.some((p) => p.needsRefresh)
+      state.activeProfileDir = active.profileDir
+      state.activeProfileName = active.profileName || active.customLabel || active.profileDir || active.email || null
+      state.activeProfileEmail = active.email || null
+      state.browserVersion = formatExtensionBrowserVersion(active)
+    } else if (state.cdpSource !== 'extension') {
+      state.extensionNeedsRefresh = false
+      state.activeProfileDir = null
+      state.activeProfileName = null
+      state.activeProfileEmail = null
+    }
+  }
+
+  async function switchActiveExtensionClient(target: ExtensionClientInfo): Promise<void> {
+    const prevConnId = extBridge.activeClientId
+    const switchingClient = prevConnId !== null && prevConnId !== target.connId
+    if (switchingClient) {
+      const toClear = [...new Set([...state.operatedTabIds, ...markedTabIds])]
+      if (toClear.length > 0 && state.cdpSource === 'extension') {
+        await applyMarkersToTabs(toClear, 'clear').catch(() => {})
+      }
+      if (cdp.isAttached) {
+        await extBridge.detachTab().catch(() => {})
+      }
+      extBridge.selectClient(target.connId)
+      cdp.handleExternalDetach()
+      state.activeTabId = null
+      state.activeUrl = ''
+      state.activeTitle = ''
+      state.streaming = false
+      state.fps = 0
+      state.operatedTabIds = []
+      markedTabIds.clear()
+      tabFrames.clear()
+      lastThumbPushAt.clear()
+    } else {
+      extBridge.selectClient(target.connId)
+    }
+
+    cdp.useExtensionMode(true)
+    state.connected = true
+    state.connecting = false
+    state.cdpSource = 'extension'
+    state.lastError = null
+    syncExtensionProfileState()
+  }
+
   const extBridge = new ChromeExtensionBridge({
-    onConnected: async ({ browserVersion, hasScripting, tabs: extTabs }) => {
+    expectedExtVersion,
+    resolveProfile: resolveProfileForExtension,
+    onConnected: async ({ browserVersion, tabs: extTabs, client }) => {
+      const label = client.profileName || client.profileDir || client.email || browserVersion
       state.extensionConnected = true
-      state.extensionNeedsRefresh = !hasScripting
-      cdp.useExtensionMode(true)
-      state.connected = true
-      state.connecting = false
-      state.cdpSource = 'extension'
-      state.browserVersion = browserVersion
-      state.lastError = null
-      tabs = extTabs
-      pushTabs(tabs)
-      recordAction('system', '主 Chrome 扩展已接入', `${browserVersion} (${extTabs.length} 个标签页，等待操作)`)
+
+      // Do not hijack an active pinned/in-flight session when another profile reconnects in background.
+      const shouldAdopt =
+        !state.connected ||
+        (pinnedProfile &&
+          (client.profileDir?.toLowerCase() === pinnedProfile.toLowerCase() ||
+            client.email?.toLowerCase() === pinnedProfile.toLowerCase() ||
+            client.profileName?.toLowerCase() === pinnedProfile.toLowerCase())) ||
+        (!pinnedProfile && state.operatedTabIds.length === 0 && !state.aiBusy)
+
+      if (shouldAdopt) {
+        const hasFocused = extBridge.listClients().some((c) => c.hasFocusedWindow)
+        const [localSnap, frontWindow] = await Promise.all([
+          readLocalChromeProfilesAsync({ extensionPath }),
+          detectFrontmostChromeWindow({ skip: hasFocused })
+        ])
+        inferLegacyClientProfiles(localSnap.profiles, frontWindow)
+        if (!pinnedProfile && state.operatedTabIds.length === 0 && !state.aiBusy && extBridge.clientCount > 1) {
+          const best = extBridge.selectBestClient({ frontWindow, localProfiles: localSnap.profiles })
+          if (best) {
+            await switchActiveExtensionClient(best)
+            tabs = best.tabs
+            pushTabs(tabs)
+          }
+        } else {
+          const updated = extBridge.listClients().find((c) => c.connId === client.connId) || client
+          await switchActiveExtensionClient(updated)
+          tabs = extTabs
+          pushTabs(tabs)
+        }
+      } else {
+        syncExtensionProfileState()
+      }
+
+      recordAction('system', '主 Chrome 扩展已接入', `${label} (${extTabs.length} 个标签页，等待操作)`)
+      pushState()
+    },
+    onClientFocusChanged: (client) => {
+      if (
+        state.cdpSource === 'extension' &&
+        !pinnedProfile &&
+        state.operatedTabIds.length === 0 &&
+        !state.aiBusy &&
+        client.hasFocusedWindow &&
+        extBridge.activeClientId !== client.connId
+      ) {
+        extBridge.selectClient(client.connId)
+        syncExtensionProfileState()
+        tabs = client.tabs
+        pushTabs(tabs)
+        pushState()
+        return
+      }
+      syncExtensionProfileState()
+      pushState()
+    },
+    onClientDisconnected: (disconnected, nextActive) => {
+      const wasActiveClient =
+        state.cdpSource === 'extension' &&
+        ((state.activeProfileDir && disconnected.profileDir === state.activeProfileDir) ||
+          (!state.activeProfileDir && nextActive !== null))
+      if (nextActive && state.cdpSource === 'extension') {
+        if (wasActiveClient) {
+          cdp.handleExternalDetach()
+          state.activeTabId = null
+          state.activeUrl = ''
+          state.activeTitle = ''
+          state.streaming = false
+          state.fps = 0
+          state.operatedTabIds = []
+          markedTabIds.clear()
+          tabs = nextActive.tabs
+          pushTabs(tabs)
+        }
+        syncExtensionProfileState()
+        pushState()
+        return
+      }
+      syncExtensionProfileState()
       pushState()
     },
     onDisconnected: () => {
       state.extensionConnected = false
       state.extensionNeedsRefresh = false
+      state.connectedProfiles = []
       if (state.cdpSource === 'extension') {
         cdp.disconnectAll()
         state.connected = false
         state.streaming = false
         state.cdpSource = null
         state.activeTabId = null
+        state.activeProfileDir = null
+        state.activeProfileName = null
+        state.activeProfileEmail = null
         pushState()
         recordAction('system', '主 Chrome 扩展断开', '可重新打开主 Chrome 扩展或改用 CDP 端口连接')
       } else {
@@ -896,12 +1252,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         state.activeTitle = cur.title
         state.activeUrl = cur.url
       }
+      syncExtensionProfileState()
       pushTabs(tabs)
       pushState()
     },
-    onFocusTab: (tabId) => {
+    onFocusTab: (tabId, client) => {
       if (!cdp.isUsingExtension) return
-      void attachTabById(tabId).catch(() => {})
+      pinnedProfile = null
+      void switchActiveExtensionClient(client)
+        .then(() => attachTabById(tabId))
+        .catch(() => {})
     },
     onCdpEvent: (_tabId, method, params) => {
       if (!cdp.isUsingExtension) return
@@ -965,13 +1325,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const cached = tabFrames.get(target.id)
     if (cached) {
       lastFrame = cached
-      orca.panels.post('stage.frame', cached)
-      broadcastPip({ type: 'frame', frame: cached })
+      postPanel('stage.frame', cached)
+      broadcastPipFrame(cached)
     } else {
       lastFrame = null
     }
 
-    await cdp.attachToTab(target, state.streamPreset)
+    const wantStream = pipClients.size > 0 || pipManager.isOpeningOrOpen
+    await cdp.attachToTab(target, state.streamPreset, { startStream: wantStream })
     state.streaming = cdp.isStreaming
     state.viewportWidth = cdp.viewport.width
     state.viewportHeight = cdp.viewport.height
@@ -983,23 +1344,195 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       flushOperatedThumbnails()
     }
     await syncChromeTabMarkers().catch(() => {})
-    void refreshTabs()
     if (state.overlayEnabled) {
       void syncOverlayIfEnabled()
     }
   }
 
-  async function connectChrome(overridePort?: number): Promise<{ state: StageState; tabs: ChromeTabInfo[] }> {
-    // Prefer already-connected MV3 main Chrome extension when no explicit port override
-    if (!overridePort && extBridge.connected) {
-      cdp.useExtensionMode(true)
-      state.connected = true
-      state.connecting = false
-      state.cdpSource = 'extension'
-      state.browserVersion = extBridge.browserVersion
-      const list = await refreshTabs()
+  interface ConnectChromeOptions {
+    profile?: string
+    launchIfMissing?: boolean
+    url?: string
+    isolatedProfile?: boolean
+    preservePin?: boolean
+  }
+
+  function buildActiveProfileSummary(): {
+    directory: string | null
+    displayName: string | null
+    email: string | null
+    pinned: boolean
+    cdpSource: StageState['cdpSource']
+  } {
+    return {
+      directory: state.activeProfileDir,
+      displayName: state.activeProfileName,
+      email: state.activeProfileEmail,
+      pinned: Boolean(pinnedProfile),
+      cdpSource: state.cdpSource
+    }
+  }
+
+  async function wakeAndAwaitRealChromeProfile(
+    targetProfile: ChromeProfileInfo,
+    initialUrl?: string
+  ): Promise<ExtensionClientInfo | null> {
+    const existingConnIds = new Set(extBridge.listClients().map((c) => c.connId))
+    openRealChromeProfile({
+      profileDirectory: targetProfile.directory,
+      initialUrl
+    })
+
+    const arrived = await extBridge.waitForClient((c) => {
+      if (c.profileDir && c.profileDir.toLowerCase() === targetProfile.directory.toLowerCase()) return true
+      if (targetProfile.gaiaId && c.gaiaId && c.gaiaId === targetProfile.gaiaId) return true
+      if (targetProfile.email && c.email && c.email.toLowerCase() === targetProfile.email.toLowerCase()) return true
+      // Legacy v0.3.1 fallback: newly connected client without identity metadata right after launching that profile
+      if (!existingConnIds.has(c.connId) && !c.supportsMultiProfile && !c.email && !c.gaiaId) return true
+      return false
+    }, 8500)
+
+    if (arrived && !arrived.profileDir) {
+      return (
+        extBridge.annotateClientProfile(arrived.connId, {
+          profileDir: targetProfile.directory,
+          profileName: targetProfile.displayName,
+          email: targetProfile.email || undefined,
+          gaiaId: targetProfile.gaiaId || undefined
+        }) || arrived
+      )
+    }
+    return arrived
+  }
+
+  async function connectChrome(
+    overridePort?: number,
+    options: ConnectChromeOptions = {}
+  ): Promise<{ state: StageState; tabs: ChromeTabInfo[] }> {
+    const rawProfile = typeof options.profile === 'string' ? options.profile.trim() : ''
+    const requestedAuto = isAutoProfileQuery(rawProfile)
+    const explicitProfile = rawProfile && !requestedAuto ? rawProfile : ''
+
+    if (!overridePort && (requestedAuto || (!explicitProfile && !options.preservePin))) {
+      pinnedProfile = null
+      state.pinnedProfile = null
+    }
+
+    // Explicit profile selection (e.g. "Tony", "Profile 1", "钟", "Default", or email)
+    if (!overridePort && explicitProfile) {
+      state.connecting = true
+      state.lastError = null
       pushState()
-      return { state: { ...state }, tabs: list }
+      try {
+        const hasFocused = extBridge.listClients().some((c) => c.hasFocusedWindow)
+        const [localSnap, frontWindow] = await Promise.all([
+          readLocalChromeProfilesAsync({ extensionPath }),
+          detectFrontmostChromeWindow({ skip: hasFocused }),
+          extBridge.connected ? extBridge.refreshFocusStates(700).catch(() => {}) : Promise.resolve()
+        ])
+        inferLegacyClientProfiles(localSnap.profiles, frontWindow)
+        let matchedClient = extBridge.findClientByProfile(explicitProfile, localSnap.profiles)
+        const matchedLocal = matchChromeProfile(explicitProfile, localSnap.profiles)
+
+        if (!matchedClient && matchedLocal) {
+          if (!matchedLocal.extensionInstalled || !matchedLocal.extensionEnabled) {
+            const msg = `Chrome 资料「${formatProfileLabel(matchedLocal)}」尚未安装或启用 Chrome Live Stage 扩展，无法直接操作该资料（也不会另开空白未登录 Chrome）。请在 Chrome 切换到该资料后打开 chrome://extensions 加载 ${extensionPath}。`
+            state.connecting = false
+            state.lastError = msg
+            pushState()
+            throw new Error(msg)
+          }
+          if (isTestEnv) {
+            const msg = `目标 Chrome 资料「${formatProfileLabel(matchedLocal)}」当前未连接扩展。`
+            state.connecting = false
+            state.lastError = msg
+            pushState()
+            throw new Error(msg)
+          }
+          matchedClient = await wakeAndAwaitRealChromeProfile(matchedLocal, options.url)
+          if (!matchedClient) {
+            const msg = `已尝试打开真实 Chrome 资料「${formatProfileLabel(matchedLocal)}」，但 8.5 秒内未收到其扩展连接。请确认该资料中 Chrome Live Stage Bridge 扩展已启用（如刚升级过扩展请在 chrome://extensions 点刷新）。`
+            state.connecting = false
+            state.lastError = msg
+            pushState()
+            throw new Error(msg)
+          }
+        }
+
+        if (!matchedClient) {
+          const available =
+            localSnap.profiles.length > 0
+              ? localSnap.profiles.map((p) => formatProfileLabel(p)).join('、')
+              : extBridge
+                  .listClients()
+                  .map((c) => c.profileName || c.profileDir || c.email || c.id)
+                  .join('、') || '无'
+          const msg = `未找到名为「${explicitProfile}」的 Chrome 资料。本机可用资料：${available}`
+          state.connecting = false
+          state.lastError = msg
+          pushState()
+          throw new Error(msg)
+        }
+
+        pinnedProfile = matchedLocal?.directory || matchedClient.profileDir || explicitProfile
+        await switchActiveExtensionClient(matchedClient)
+        const list = await refreshTabs()
+        pushState()
+        recordAction(
+          'system',
+          '切换 Chrome 资料',
+          `${state.activeProfileName || pinnedProfile}${state.activeProfileEmail ? ` (${state.activeProfileEmail})` : ''}`
+        )
+        return { state: { ...state, connectedProfiles: [...state.connectedProfiles] }, tabs: list }
+      } catch (err) {
+        state.connecting = false
+        state.lastError = err instanceof Error ? err.message : String(err)
+        pushState()
+        throw err
+      }
+    }
+
+    // No explicit port override: honor active pin or auto-follow the user's current Chrome profile
+    if (!overridePort) {
+      const localSnap = await readLocalChromeProfilesAsync({ extensionPath })
+
+      if (pinnedProfile && options.preservePin) {
+        if (extBridge.connected) {
+          await extBridge.refreshFocusStates(600).catch(() => {})
+          const pinnedClient = extBridge.findClientByProfile(pinnedProfile, localSnap.profiles)
+          if (pinnedClient) {
+            await switchActiveExtensionClient(pinnedClient)
+            const list = await refreshTabs()
+            pushState()
+            return { state: { ...state, connectedProfiles: [...state.connectedProfiles] }, tabs: list }
+          }
+        }
+        // Pinned profile disconnected — re-connect that exact profile instead of drifting
+        return await connectChrome(undefined, {
+          profile: pinnedProfile,
+          launchIfMissing: options.launchIfMissing,
+          url: options.url
+        })
+      }
+
+      if (extBridge.connected) {
+        const hasFocused = extBridge.listClients().some((c) => c.hasFocusedWindow)
+        const [frontWindow] = await Promise.all([
+          detectFrontmostChromeWindow({ skip: hasFocused }),
+          extBridge.refreshFocusStates(600).catch(() => {})
+        ])
+        inferLegacyClientProfiles(localSnap.profiles, frontWindow)
+        const best = extBridge.selectBestClient({
+          frontWindow,
+          localProfiles: localSnap.profiles
+        })
+        if (best) {
+          await switchActiveExtensionClient(best)
+          const list = await refreshTabs()
+          pushState()
+          return { state: { ...state, connectedProfiles: [...state.connectedProfiles] }, tabs: list }
+        }
+      }
     }
 
     const targetPort = overridePort || cdpPort
@@ -1010,25 +1543,90 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const endpoint = overridePort
         ? await probeCdpPort(targetPort)
         : await discoverChromeEndpoint(targetPort)
-      if (!endpoint) {
-        state.connected = false
+      if (endpoint) {
+        cdp.useExtensionMode(false)
+        cdp.setEndpoint(endpoint)
+        state.connected = true
         state.connecting = false
-        state.cdpSource = null
-        state.lastError = `未检测到可调试的 Chrome（端口 ${targetPort}）。可点「一键启动 Chrome」、加载主 Chrome 扩展或打开 chrome://inspect/#remote-debugging。`
+        state.cdpPort = endpoint.port
+        state.cdpSource = endpoint.source
+        state.browserVersion = endpoint.browserVersion
+        syncExtensionProfileState()
+        const list = await refreshTabs()
         pushState()
-        return { state: { ...state }, tabs: [] }
+        recordAction('system', '连接 Chrome', `${endpoint.browserVersion} (:${endpoint.port})`)
+        return { state: { ...state, connectedProfiles: [...state.connectedProfiles] }, tabs: list }
       }
-      cdp.useExtensionMode(false)
-      cdp.setEndpoint(endpoint)
-      state.connected = true
+
+      // If no extension and no CDP endpoint are running yet, optionally wake the user's REAL Chrome profile.
+      // Never silently spawn an empty ~/.orca-chrome-stage-profile unless explicitly requested.
+      if (!overridePort && options.launchIfMissing) {
+        const allowIsolated = Boolean(options.isolatedProfile) || Boolean(chromeProfileDir && chromeProfileDir.trim())
+        if (!allowIsolated) {
+          const localSnap = await readLocalChromeProfilesAsync({ extensionPath })
+          const preferred =
+            localSnap.profiles.find((p) => p.lastUsed) ||
+            localSnap.profiles.find((p) => p.extensionInstalled && p.extensionEnabled) ||
+            localSnap.profiles[0] ||
+            null
+
+          if (preferred && preferred.extensionInstalled && preferred.extensionEnabled && !isTestEnv) {
+            const arrived = await wakeAndAwaitRealChromeProfile(preferred, options.url)
+            if (arrived) {
+              await switchActiveExtensionClient(arrived)
+              const list = await refreshTabs()
+              pushState()
+              recordAction(
+                'system',
+                '已唤醒真实 Chrome 资料',
+                `${formatProfileLabel(preferred)} (${list.length} 个标签页)`
+              )
+              return { state: { ...state, connectedProfiles: [...state.connectedProfiles] }, tabs: list }
+            }
+          }
+
+          const profileHint = preferred
+            ? preferred.extensionInstalled && preferred.extensionEnabled
+              ? `当前真实 Chrome 资料「${formatProfileLabel(preferred)}」已装扩展但未连上，请确认扩展已启用并已加载最新版本。`
+              : `当前正在使用的真实 Chrome 资料「${formatProfileLabel(preferred)}」尚未安装 Chrome Live Stage 扩展。`
+            : '未检测到已连接的真实 Chrome 扩展。'
+          state.connected = false
+          state.connecting = false
+          state.cdpSource = null
+          state.lastError = `${profileHint}为避免打开空白未登录 Chrome，已阻止自动创建临时资料目录；请在当前 Chrome 资料加载扩展（${extensionPath}）或开启 chrome://inspect/#remote-debugging。`
+          pushState()
+          return { state: { ...state, connectedProfiles: [...state.connectedProfiles] }, tabs: [] }
+        }
+
+        const launched = await launchDebugChrome({
+          port: targetPort,
+          profileDir: chromeProfileDir,
+          initialUrl: options.url || 'https://www.google.com'
+        })
+        cdp.useExtensionMode(false)
+        cdp.setEndpoint(launched)
+        state.connected = true
+        state.connecting = false
+        state.cdpPort = launched.port
+        state.cdpSource = launched.source
+        state.browserVersion = launched.browserVersion
+        syncExtensionProfileState()
+        const list = await refreshTabs()
+        if (list.length > 0) {
+          await attachTabById(list[0].id)
+        } else {
+          pushState()
+        }
+        recordAction('system', '启动 Chrome', `独立调试资料实例已就绪 (:${launched.port})`)
+        return { state: { ...state, connectedProfiles: [...state.connectedProfiles] }, tabs: list }
+      }
+
+      state.connected = false
       state.connecting = false
-      state.cdpPort = endpoint.port
-      state.cdpSource = endpoint.source
-      state.browserVersion = endpoint.browserVersion
-      const list = await refreshTabs()
+      state.cdpSource = null
+      state.lastError = `未检测到已连接的真实 Chrome（扩展未连接且端口 ${targetPort} 无响应）。请打开当前正在使用的 Chrome 并确认 Chrome Live Stage 扩展已启用，或开启 chrome://inspect/#remote-debugging。`
       pushState()
-      recordAction('system', '连接 Chrome', `${endpoint.browserVersion} (:${endpoint.port})`)
-      return { state: { ...state }, tabs: list }
+      return { state: { ...state, connectedProfiles: [...state.connectedProfiles] }, tabs: [] }
     } catch (err) {
       state.connected = false
       state.connecting = false
@@ -1038,46 +1636,41 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
-  async function launchAndConnectChrome(initialUrl?: string): Promise<{ state: StageState; tabs: ChromeTabInfo[] }> {
-    state.connecting = true
-    state.lastError = null
-    pushState()
-    try {
-      const endpoint = await launchDebugChrome({
-        port: cdpPort,
-        profileDir: chromeProfileDir,
-        initialUrl: initialUrl || 'https://www.google.com'
-      })
-      cdp.useExtensionMode(false)
-      cdp.setEndpoint(endpoint)
-      state.connected = true
-      state.connecting = false
-      state.cdpPort = endpoint.port
-      state.cdpSource = endpoint.source
-      state.browserVersion = endpoint.browserVersion
-      const list = await refreshTabs()
-      if (list.length > 0) {
-        await attachTabById(list[0].id)
-      } else {
-        pushState()
-      }
-      recordAction('system', '启动 Chrome', `持久化调试实例已就绪 (:${endpoint.port})`)
-      return { state: { ...state }, tabs: list }
-    } catch (err) {
-      state.connecting = false
-      state.lastError = err instanceof Error ? err.message : String(err)
-      pushState()
-      throw err
+  async function launchAndConnectChrome(
+    initialUrl?: string,
+    options?: { profile?: string; isolatedProfile?: boolean }
+  ): Promise<{ state: StageState; tabs: ChromeTabInfo[] }> {
+    const res = await connectChrome(undefined, {
+      profile: options?.profile,
+      launchIfMissing: true,
+      url: initialUrl,
+      isolatedProfile: options?.isolatedProfile
+    })
+    if (!res.state.connected) {
+      throw new Error(res.state.lastError || '无法连接或唤醒真实 Chrome')
     }
+    return res
   }
 
-  async function ensureAttachedForAi(targetTabId?: string): Promise<void> {
-    if (!cdp.isConnected) {
-      const res = await connectChrome()
+  async function ensureAttachedForAi(targetTabId?: string, requestedProfile?: string): Promise<void> {
+    if (requestedProfile) {
+      const res = await connectChrome(undefined, {
+        profile: requestedProfile,
+        launchIfMissing: true
+      })
       if (!res.state.connected) {
-        throw new Error(res.state.lastError || '尚未连接 Chrome，请先调用 chrome_connect 或在 Orca 小屏点击启动 Chrome')
+        throw new Error(res.state.lastError || `无法连接到 Chrome 资料「${requestedProfile}」`)
       }
+    } else if (!cdp.isConnected) {
+      const res = await connectChrome(undefined, { launchIfMissing: true, preservePin: true })
+      if (!res.state.connected) {
+        throw new Error(res.state.lastError || '尚未连接 Chrome，请确认当前 Chrome 的扩展已启用或调用 chrome_connect')
+      }
+    } else if (state.cdpSource === 'extension' && !targetTabId && state.operatedTabIds.length === 0) {
+      // Fresh AI task with no explicit tabId: follow the user's current active Chrome profile (or pinned profile)
+      await connectChrome(undefined, { preservePin: true })
     }
+
     if (targetTabId && targetTabId !== state.activeTabId) {
       await attachTabById(targetTabId)
     } else if (!cdp.isAttached || !state.activeTabId) {
@@ -1086,7 +1679,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const created = await cdp.createTab('about:blank')
         await attachTabById(created.id)
       } else {
-        await attachTabById(list[0].id)
+        const preferredTab = list.find((t) => t.active) || list[0]
+        await attachTabById(preferredTab.id)
       }
     } else {
       markOperatedTab(state.activeTabId)
@@ -1110,6 +1704,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     const execute = async (): Promise<T> => {
+      // Secondary hard-brake check at dequeue time: stops queued mutating actions immediately if user hit Takeover!
+      if (mutating && state.aiPaused) {
+        recordAction('ai', `${actionName}（队列已拦截）`, '当前处于人工接管模式，等待用户恢复 AI', false)
+        throw new Error(
+          '用户已在 Chrome Live Stage 悬浮窗开启「人工接管/暂停 AI」。请暂停操作，提示用户完成操作并点击「恢复 AI」。'
+        )
+      }
       cancelAutoClose()
       aiInFlightCount += 1
       const start = Date.now()
@@ -1231,23 +1832,95 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   async function handleMcpTool(name: string, args: Record<string, unknown>): Promise<unknown> {
     const optTabId = typeof args.tabId === 'string' && args.tabId ? args.tabId : undefined
+    const optProfile = typeof args.profile === 'string' && args.profile.trim() ? args.profile.trim() : undefined
 
     switch (name) {
-      case 'chrome_status':
-        return { state: { ...state }, tabCount: tabs.length }
+      case 'chrome_status': {
+        const localSnap = await readLocalChromeProfilesAsync({ extensionPath })
+        return {
+          state: { ...state, connectedProfiles: [...state.connectedProfiles] },
+          tabCount: tabs.length,
+          expectedExtVersion,
+          activeProfile: buildActiveProfileSummary(),
+          connectedProfiles: extBridge.getConnectedProfileSummaries(),
+          localProfiles: localSnap.profiles.map((p) => ({
+            directory: p.directory,
+            displayName: p.displayName,
+            email: p.email,
+            lastUsed: p.lastUsed,
+            extensionInstalled: p.extensionInstalled,
+            extensionEnabled: p.extensionEnabled
+          }))
+        }
+      }
+
+      case 'chrome_list_profiles': {
+        const hasFocused = extBridge.listClients().some((c) => c.hasFocusedWindow)
+        const [localSnap, frontWindow] = await Promise.all([
+          readLocalChromeProfilesAsync({ extensionPath }),
+          detectFrontmostChromeWindow({ skip: hasFocused }),
+          extBridge.connected ? extBridge.refreshFocusStates(700).catch(() => {}) : Promise.resolve()
+        ])
+        inferLegacyClientProfiles(localSnap.profiles, frontWindow)
+        syncExtensionProfileState()
+        const connectedClients = extBridge.listClients()
+        const activeConnId = extBridge.activeClientId
+        const profiles = localSnap.profiles.map((p) => {
+          const client = connectedClients.find(
+            (c) =>
+              (c.profileDir && c.profileDir.toLowerCase() === p.directory.toLowerCase()) ||
+              (p.gaiaId && c.gaiaId && c.gaiaId === p.gaiaId) ||
+              (p.email && c.email && c.email.toLowerCase() === p.email.toLowerCase())
+          )
+          return {
+            ...p,
+            connected: Boolean(client),
+            active: Boolean(client && client.connId === activeConnId),
+            hasFocusedWindow: Boolean(client?.hasFocusedWindow),
+            lastFocusedAt: client?.lastFocusedAt || 0,
+            tabCount: client?.tabs.length || 0,
+            extVersion: client?.extVersion || '',
+            needsRefresh: Boolean(client?.needsRefresh)
+          }
+        })
+        return {
+          expectedExtVersion,
+          activeProfile: buildActiveProfileSummary(),
+          pinnedProfile,
+          frontmostWindow: frontWindow,
+          connectedProfiles: extBridge.getConnectedProfileSummaries(),
+          profiles
+        }
+      }
 
       case 'chrome_connect': {
         const port = typeof args.port === 'number' ? args.port : undefined
-        const res = await connectChrome(port)
-        if (!res.state.connected && args.launchIfMissing) {
-          return await launchAndConnectChrome(typeof args.url === 'string' ? args.url : undefined)
+        const res = await connectChrome(port, {
+          profile: optProfile,
+          launchIfMissing: Boolean(args.launchIfMissing),
+          url: typeof args.url === 'string' ? args.url : undefined,
+          isolatedProfile: Boolean(args.isolatedProfile)
+        })
+        return {
+          ...res,
+          activeProfile: buildActiveProfileSummary()
         }
-        return res
       }
 
       case 'chrome_list_tabs': {
-        if (!cdp.isConnected) await connectChrome()
-        return { activeTabId: state.activeTabId, operatedTabIds: [...state.operatedTabIds], tabs: await refreshTabs() }
+        if (optProfile) {
+          await connectChrome(undefined, { profile: optProfile, launchIfMissing: true })
+        } else if (!cdp.isConnected) {
+          await connectChrome(undefined, { preservePin: true })
+        } else if (state.cdpSource === 'extension' && state.operatedTabIds.length === 0) {
+          await connectChrome(undefined, { preservePin: true })
+        }
+        return {
+          activeProfile: buildActiveProfileSummary(),
+          activeTabId: state.activeTabId,
+          operatedTabIds: [...state.operatedTabIds],
+          tabs: await refreshTabs()
+        }
       }
 
       case 'chrome_switch_tab': {
@@ -1255,14 +1928,31 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         return await runAiAction('切换标签页', tabId, true, async () => {
           await ensureAttachedForAi()
           await attachTabById(tabId)
-          return { activeTabId: state.activeTabId, url: state.activeUrl, title: state.activeTitle }
+          return {
+            activeProfile: buildActiveProfileSummary(),
+            activeTabId: state.activeTabId,
+            url: state.activeUrl,
+            title: state.activeTitle
+          }
         })
       }
 
       case 'chrome_new_tab': {
         const url = typeof args.url === 'string' ? args.url : 'about:blank'
         return await runAiAction('新建标签页', url, true, async () => {
-          if (!cdp.isConnected) await connectChrome()
+          if (optProfile) {
+            const conn = await connectChrome(undefined, { profile: optProfile, launchIfMissing: true })
+            if (!conn.state.connected) {
+              throw new Error(conn.state.lastError || `无法连接到 Chrome 资料「${optProfile}」`)
+            }
+          } else if (!cdp.isConnected) {
+            const conn = await connectChrome(undefined, { launchIfMissing: true, preservePin: true })
+            if (!conn.state.connected) {
+              throw new Error(conn.state.lastError || '尚未连接 Chrome')
+            }
+          } else if (state.cdpSource === 'extension' && state.operatedTabIds.length === 0) {
+            await connectChrome(undefined, { preservePin: true })
+          }
           const tab = await cdp.createTab(url)
           if (!tabs.some((t) => t.id === tab.id)) {
             tabs = [tab, ...tabs]
@@ -1271,7 +1961,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           if (!isTestEnv && pipManager.supported && !pipManager.isOpeningOrOpen) {
             void togglePipWindow(true, false).catch(() => {})
           }
-          return { tab, activeTabId: state.activeTabId }
+          return {
+            activeProfile: buildActiveProfileSummary(),
+            tab,
+            activeTabId: state.activeTabId
+          }
         })
       }
 
@@ -1298,8 +1992,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const navAction = String(args.action || 'goto')
         const url = typeof args.url === 'string' ? args.url : ''
         return await runAiAction('导航', url || navAction, true, async () => {
-          await ensureAttachedForAi(optTabId)
+          await ensureAttachedForAi(optTabId, optProfile)
           emitAiCursor(state.viewportWidth / 2, 24, 'navigate', url || navAction)
+          const settled = cdp.waitForNavigationSettle(1400)
           if (navAction === 'back' || navAction === 'forward') {
             await cdp.history(navAction)
           } else if (navAction === 'reload') {
@@ -1307,9 +2002,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           } else {
             await cdp.navigate(url)
           }
-          await new Promise((r) => setTimeout(r, 400))
+          await settled
           await refreshTabs()
-          return { ok: true, url: state.activeUrl, title: state.activeTitle }
+          return {
+            ok: true,
+            activeProfile: buildActiveProfileSummary(),
+            url: state.activeUrl,
+            title: state.activeTitle
+          }
         })
       }
 
@@ -1320,7 +2020,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           const snap = await cdp.getPageSnapshot(maxElements)
           overlayElements = snap.elements
           if (state.overlayEnabled) {
-            orca.panels.post('stage.overlay', {
+            postPanel('stage.overlay', {
               elements: overlayElements,
               viewportWidth: snap.viewport.width,
               viewportHeight: snap.viewport.height
@@ -1370,20 +2070,58 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           ref: typeof args.ref === 'string' ? args.ref : undefined,
           selector: typeof args.selector === 'string' ? args.selector : undefined
         }
-        const detail = `${target.ref || target.selector || '当前焦点'} ← "${text.slice(0, 24)}"`
+        const preRef = target.ref ? cdp.getRef(target.ref) : undefined
+        const likelyPassword =
+          preRef?.type === 'password' ||
+          Boolean(target.selector && /password|passwd|pwd/i.test(target.selector))
+        const safePreview = likelyPassword ? '••••••' : text.slice(0, 24)
+        const detail = `${target.ref || target.selector || '当前焦点'} ← "${safePreview}"`
         return await runAiAction('输入文本', detail, true, async () => {
           await ensureAttachedForAi(optTabId)
+          let isPassword = likelyPassword
           if (target.ref || target.selector) {
             const pt = await cdp.resolveTargetPoint(target)
-            emitAiCursor(pt.x, pt.y, 'type', `输入 "${text.slice(0, 18)}"`, pt.box)
+            if (pt.isPassword) isPassword = true
+            emitAiCursor(pt.x, pt.y, 'type', `输入 "${isPassword ? '••••••' : text.slice(0, 18)}"`, pt.box)
             await cdp.clickAt(pt.x, pt.y, 1)
           } else {
-            emitAiCursor(state.viewportWidth / 2, state.viewportHeight / 2, 'type', `输入 "${text.slice(0, 18)}"`)
+            const activePwd = await cdp
+              .evalJs<boolean>(
+                `Boolean(document.activeElement && document.activeElement.tagName === 'INPUT' && String(document.activeElement.getAttribute('type') || '').toLowerCase() === 'password')`
+              )
+              .catch(() => false)
+            if (activePwd) isPassword = true
+            emitAiCursor(
+              state.viewportWidth / 2,
+              state.viewportHeight / 2,
+              'type',
+              `输入 "${isPassword ? '••••••' : text.slice(0, 18)}"`
+            )
           }
           if (args.clear) {
-            await cdp.evalJs(
-              `(() => { const a = document.activeElement; if (a && 'value' in a) { a.value = ''; a.dispatchEvent(new Event('input', { bubbles: true })); } })()`
-            )
+            // React / Vue controlled input + contenteditable compatible clear
+            await cdp.evalJs(`(() => {
+              const a = document.activeElement;
+              if (!a) return;
+              if (a.isContentEditable) {
+                try {
+                  document.execCommand('selectAll', false);
+                  document.execCommand('delete', false);
+                } catch {
+                  a.textContent = '';
+                }
+                a.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+                return;
+              }
+              if (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') {
+                const proto = a.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                if (setter) setter.call(a, '');
+                else a.value = '';
+                a.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+                a.dispatchEvent(new Event('change', { bubbles: true }));
+              }
+            })()`)
           }
           await cdp.insertText(text)
           if (args.submit) await cdp.pressNamedKey('Enter')
@@ -1489,6 +2227,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       case 'chrome_request_human': {
         const reason = String(args.reason || '请协助完成当前页面操作（如登录/验证）')
         const timeoutMs = Math.min(300_000, Math.max(5_000, Number(args.timeoutMs || 120_000)))
+        if (pendingHumanResolver) {
+          const prev = pendingHumanResolver
+          pendingHumanResolver = null
+          prev({ resumedByUser: false, note: '被新的人工协助请求替代' })
+        }
+        cancelAutoClose()
         state.aiPaused = true
         state.humanRequestReason = reason
         state.aiStatusText = `等待协助: ${reason}`
@@ -1503,17 +2247,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           .catch(() => {})
 
         return await new Promise((resolve) => {
+          const myResolver = (res: { resumedByUser: boolean; note?: string }) => {
+            clearTimeout(timer)
+            resolve(res)
+          }
           const timer = setTimeout(() => {
-            if (pendingHumanResolver) {
+            if (pendingHumanResolver === myResolver) {
               pendingHumanResolver = null
+              state.humanRequestReason = null
+              state.aiStatusText = state.aiPaused ? '人工接管中' : '待命中'
+              pushState()
+              void syncChromeTabMarkers()
               resolve({ resumedByUser: false, timedOut: true, reason })
             }
           }, timeoutMs)
 
-          pendingHumanResolver = (res) => {
-            clearTimeout(timer)
-            resolve(res)
-          }
+          pendingHumanResolver = myResolver
         })
       }
 
@@ -1546,7 +2295,34 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       ws.sendJson({ type: 'state', state: { ...state, operatedTabIds: [...state.operatedTabIds] } })
       ws.sendJson({ type: 'tabs', tabs: [...tabs], activeTabId: state.activeTabId, operatedTabIds: [...state.operatedTabIds] })
-      if (lastFrame) ws.sendJson({ type: 'frame', frame: lastFrame })
+      if (lastFrame) {
+        if (typeof ws.sendBinary === 'function') {
+          ws.sendBinary(
+            encodeBinaryPipFrame(
+              {
+                tabId: lastFrame.tabId,
+                width: lastFrame.width,
+                height: lastFrame.height,
+                fps: lastFrame.fps,
+                timestamp: lastFrame.timestamp
+              },
+              lastFrame.data
+            )
+          )
+        } else {
+          ws.sendJson({ type: 'frame', frame: lastFrame })
+        }
+      }
+      // On-demand screencast: start streaming as soon as a PiP viewer connects!
+      if (cdp.isAttached && !cdp.isStreaming && state.operatedTabIds.length > 0) {
+        void cdp
+          .startScreencast(state.streamPreset)
+          .then(() => {
+            state.streaming = cdp.isStreaming
+            pushState()
+          })
+          .catch(() => {})
+      }
       for (const id of state.operatedTabIds.slice(0, 8)) {
         const f = tabFrames.get(id)
         if (f) {
@@ -1559,7 +2335,28 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ws.onMessage(async (raw) => {
         try {
           const m = JSON.parse(raw) as Record<string, unknown>
-          if (m.type === 'mouse' && m.event) {
+          if (m.type === 'viewport') {
+            const w = Number(m.width)
+            const h = Number(m.height)
+            const dpr = Number(m.dpr || 1)
+            if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+              cdp.setScreencastTargetSize(w, h, Number.isFinite(dpr) ? dpr : 1)
+            }
+          } else if (m.type === 'pipUserClose') {
+            if (!state.aiBusy && !state.humanRequestReason) {
+              await releaseOperatedTab(undefined, true)
+            } else {
+              cancelAutoClose()
+              state.pipPinned = false
+              pipManager.close()
+              if (cdp.isStreaming) {
+                state.streaming = false
+                state.fps = 0
+                void cdp.stopScreencast().catch(() => {})
+              }
+              pushState()
+            }
+          } else if (m.type === 'mouse' && m.event) {
             await cdp.dispatchMouse(m.event as Parameters<CdpPageClient['dispatchMouse']>[0])
           } else if (m.type === 'wheel' && m.event) {
             const ev = m.event as { x: number; y: number; deltaX: number; deltaY: number }
@@ -1567,7 +2364,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           } else if (m.type === 'insertText' && typeof m.text === 'string') {
             await cdp.insertText(m.text)
           } else if (m.type === 'key' && typeof m.key === 'string') {
-            await cdp.pressNamedKey(m.key)
+            await cdp.pressNamedKey(m.key, typeof m.modifiers === 'number' ? m.modifiers : 0)
           } else if (m.type === 'setPaused') {
             setTakeoverState(Boolean(m.paused), '悬浮小窗切换')
           } else if (m.type === 'resolveHuman') {
@@ -1601,12 +2398,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           // ignore invalid pip message
         }
       })
-      ws.onClose(() => pipClients.delete(ws))
+      ws.onClose(() => {
+        pipClients.delete(ws)
+        if (pipClients.size === 0 && cdp.isStreaming) {
+          state.streaming = false
+          state.fps = 0
+          void cdp.stopScreencast().catch(() => {})
+        }
+      })
     },
     onLog: (msg) => orca.log(msg)
   })
 
-  const isTestEnv = Boolean(process.env.NODE_TEST_CONTEXT || process.env.ORCA_PLUGIN_TEST)
   if (!isTestEnv) {
     // Clean up any orphaned native PiP process left behind from a previous reload/crash.
     pipManager.cleanupStalePid()
@@ -1620,14 +2423,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
-  // Panel request handlers
+  // Panel request handlers (kept for unit tests and programmatic dev requests)
   orca.panels.handle('stage.getState', async () => {
     setTimeout(() => {
-      if (lastFrame) orca.panels.post('stage.frame', lastFrame)
+      if (lastFrame) postPanel('stage.frame', lastFrame)
       for (const id of state.operatedTabIds.slice(0, 8)) {
         const f = tabFrames.get(id)
         if (f) {
-          orca.panels.post('stage.tabThumb', {
+          postPanel('stage.tabThumb', {
             tabId: id,
             data: f.data,
             width: f.width,
@@ -1649,11 +2452,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
 
-  orca.panels.handle('stage.connect', async (input) => await connectChrome(input?.port))
+  orca.panels.handle('stage.connect', async (input) => await connectChrome(input?.port, { profile: input?.profile }))
 
   orca.panels.handle('stage.disconnect', async () => {
     await releaseOperatedTab(undefined, true)
     cdp.disconnectAll()
+    pinnedProfile = null
+    state.pinnedProfile = null
     state.connected = false
     state.streaming = false
     state.fps = 0
@@ -1661,6 +2466,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     state.activeTabId = null
     state.activeTitle = ''
     state.activeUrl = ''
+    state.activeProfileDir = null
+    state.activeProfileName = null
+    state.activeProfileEmail = null
     tabs = []
     overlayElements = []
     pushTabs(tabs)
@@ -1669,7 +2477,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { state: { ...state, operatedTabIds: [] } }
   })
 
-  orca.panels.handle('stage.launchChrome', async (input) => await launchAndConnectChrome(input?.url))
+  orca.panels.handle(
+    'stage.launchChrome',
+    async (input) => await launchAndConnectChrome(input?.url, { profile: input?.profile })
+  )
 
   orca.panels.handle('stage.listTabs', async () => {
     const list = await refreshTabs()
@@ -1856,7 +2667,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const snapshot = await cdp.getPageSnapshot(40)
     overlayElements = snapshot.elements
     if (state.overlayEnabled) {
-      orca.panels.post('stage.overlay', {
+      postPanel('stage.overlay', {
         elements: overlayElements,
         viewportWidth: snapshot.viewport.width,
         viewportHeight: snapshot.viewport.height
@@ -1901,7 +2712,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     } else {
       recordAction('user', '停止录制', `共录制 ${recordedSteps.length} 步`)
     }
-    orca.panels.post('stage.recorded', { steps: recordedSteps })
+    postPanel('stage.recorded', { steps: recordedSteps })
     pushState()
     return { state: { ...state }, steps: [...recordedSteps] }
   })
