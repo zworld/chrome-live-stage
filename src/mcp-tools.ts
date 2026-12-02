@@ -30,6 +30,10 @@ export const MCP_TOOLS: McpToolDef[] = [
         isolatedProfile: {
           type: 'boolean',
           description: '仅在明确需要独立空白调试资料目录时设为 true，默认 false'
+        },
+        task: {
+          type: 'string',
+          description: '强烈建议传入：当前任务的简短语义名（建议带前置 Emoji，4-10字，如 "🔍 止血表单验证"、"🧪 工作台覆盖率验证"、"📝 需求评审跟进"），将直接作为 Chrome 标签分组名展示，让用户一眼看清 AI 正在干什么'
         }
       }
     }
@@ -50,17 +54,21 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       required: ['tabId'],
-      properties: { tabId: { type: 'string' } }
+      properties: {
+        tabId: { type: 'string' },
+        task: { type: 'string', description: '可选：当前任务的简短语义名（带 Emoji，如 "🧪 覆盖率验证"），用于更新 Chrome 标签分组标题' }
+      }
     }
   },
   {
     name: 'chrome_new_tab',
-    description: '在当前正在使用的（或指定 profile 的）真实 Chrome 中新建标签页并自动在悬浮窗显示。',
+    description: '在当前正在使用的（或指定 profile 的）真实 Chrome 中新建标签页并自动在悬浮窗显示。强烈建议传入 task 描述当前任务，让 Chrome 标签分组直接显示正在做什么。',
     inputSchema: {
       type: 'object',
       properties: {
         url: { type: 'string' },
-        profile: { type: 'string', description: '可选：指定 Chrome 资料名、目录名或邮箱（省略则跟随当前正在使用的 Chrome）' }
+        profile: { type: 'string', description: '可选：指定 Chrome 资料名、目录名或邮箱（省略则跟随当前正在使用的 Chrome）' },
+        task: { type: 'string', description: '强烈建议传入：当前任务的简短语义名（带前置 Emoji，4-10字，如 "🔍 止血表单验证"、"🧪 覆盖率验证"、"🛏️ 婴儿床跟进"），用于 Chrome 标签分组命名' }
       }
     }
   },
@@ -80,6 +88,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         tabId: { type: 'string', description: '可选：先切换到该标签页再执行' },
         profile: { type: 'string', description: '可选：指定 Chrome 资料名、目录名或邮箱' },
+        task: { type: 'string', description: '强烈建议传入：当前任务的简短语义名（带前置 Emoji，4-10字，如 "🔍 止血表单验证"、"🧪 覆盖率验证"），用于 Chrome 标签分组命名' },
         url: { type: 'string' },
         action: { type: 'string', enum: ['goto', 'back', 'forward', 'reload'] }
       }

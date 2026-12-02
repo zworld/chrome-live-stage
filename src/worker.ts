@@ -110,69 +110,115 @@ export function stepsToPlaywrightScript(name: string, steps: RecordedStep[]): st
   return lines.join('\n')
 }
 
+function pickSemanticEmoji(text: string, url = ''): string {
+  const combined = `${text} ${url}`.toLowerCase()
+  if (/覆盖率|单测|补测|测试|验证|回归|coverage|unittest|test|spec|qa|pipeline|ci/.test(combined)) return '🧪'
+  if (/止血|表单|审批|工单|发布|上线|部署|ticket|deploy|release|approval|form/.test(combined)) return '📋'
+  if (/监控|告警|日志|大盘|看板|性能|指标|argos|slardar|grafana|metric|trace|apm/.test(combined)) return '📊'
+  if (/搜索|查询|排查|定位|调研|对比|search|query|find|google\.|baidu\.com/.test(combined)) return '🔍'
+  if (/pr|mr|代码|仓库|提交|diff|review|commit|github\.com|code\.byted|gitlab/.test(combined)) return '💻'
+  if (/文档|prd|评审|纪要|需求|方案|笔记|doc|wiki|feishu\.cn|larkoffice|notion/.test(combined)) return '📝'
+  if (/登录|认证|扫码|验证身份|login|signin|auth|oauth|sso/.test(combined)) return '🔐'
+  if (/购|买|比价|婴儿|商品|订单|jd\.com|taobao|tmall|amazon/.test(combined)) return '🛍️'
+  if (/邮件|mail|gmail|inbox/.test(combined)) return '✉️'
+  if (/视频|播客|直播|youtube|bilibili/.test(combined)) return '🎬'
+  return '✨'
+}
+
+function cleanPageTaskTitle(rawTitle: string): string {
+  let t = stripOrcaTitlePrefix(rawTitle || '').trim()
+  if (!t || /^https?:\/\//i.test(t)) return ''
+  // Remove common noisy site/app suffixes while preserving the actual task/document/page title
+  t = t
+    .replace(/\s*[-|·—–]\s*(?:Google\s*(?:搜索|Search)|百度一下.*|百度搜索|飞书云文档|飞书文档|Lark\s*Docs?|GitHub|ByteDance|Bits(?:\s*DevOps)?|Chrome|YouTube|知乎|哔哩哔哩.*)\s*$/i, '')
+    .trim()
+  // Split on standard separators and pick the first informative segment
+  const parts = t.split(/\s+[-|·—–]\s+/).map((s) => s.trim()).filter(Boolean)
+  const core = parts[0] || t
+  const genericTitles = new Set(['new tab', 'untitled', '新标签页', 'about:blank', 'loading', '加载中', '加载中...'])
+  if (genericTitles.has(core.toLowerCase())) return ''
+  return core.slice(0, 12)
+}
+
 export function deriveTabGroupMeta(
   operatedTabs: Array<{ title?: string; url?: string }>,
-  mode: 'active' | 'handoff' | 'clear'
+  mode: 'active' | 'handoff' | 'clear',
+  explicitTask?: string | null
 ): { title: string; color: string } {
-  const palette = ['blue', 'purple', 'cyan', 'green', 'pink']
+  const palette = ['purple', 'pink', 'blue', 'cyan', 'green', 'yellow', 'grey']
   const first = operatedTabs[0]
-  let label = ''
-  let hashKey = ''
+  const rawUrl = first?.url || ''
 
-  if (first?.url) {
-    try {
-      const u = new URL(first.url)
-      const host = u.hostname.replace(/^www\./i, '')
-      hashKey = host || first.url
-      const knownBrands: Array<[RegExp, string]> = [
-        [/^github\.com$/i, 'GitHub'],
-        [/(?:^|\.)google\./i, 'Google'],
-        [/(?:^|\.)baidu\.com$/i, '百度'],
-        [/(?:^|\.)feishu\.cn$|(?:^|\.)larkoffice\.com$/i, '飞书'],
-        [/(?:^|\.)bytedance\.(?:net|com)$/i, 'ByteDance'],
-        [/(?:^|\.)youtube\.com$/i, 'YouTube'],
-        [/(?:^|\.)x\.com$|(?:^|\.)twitter\.com$/i, 'X'],
-        [/(?:^|\.)zhihu\.com$/i, '知乎'],
-        [/(?:^|\.)bilibili\.com$/i, 'B站'],
-        [/(?:^|\.)figma\.com$/i, 'Figma'],
-        [/(?:^|\.)linear\.app$/i, 'Linear'],
-        [/(?:^|\.)notion\.so$/i, 'Notion'],
-        [/(?:^|\.)vercel\.com$/i, 'Vercel']
-      ]
-      for (const [re, brand] of knownBrands) {
-        if (re.test(host)) {
-          label = brand
-          break
-        }
-      }
-      if (!label && first.title) {
-        const cleanTitle = stripOrcaTitlePrefix(first.title)
-          .split(/\s+[-|·—–]\s+/)[0]
-          ?.trim()
-        if (cleanTitle && cleanTitle !== 'New Tab' && cleanTitle !== 'Untitled' && !/^https?:\/\//i.test(cleanTitle)) {
-          label = cleanTitle.slice(0, 10)
-        }
-      }
-      if (!label && host) {
-        label = host.split('.')[0]?.slice(0, 12) || host.slice(0, 12)
-      }
-    } catch {
-      // fallback below
+  let label = ''
+  let leadingEmoji = ''
+
+  // Priority 1: Explicit semantic task name provided by the AI agent (Codex-grade intent clarity!)
+  const taskClean = typeof explicitTask === 'string' ? explicitTask.trim() : ''
+  if (taskClean) {
+    const emojiMatch = taskClean.match(/^(\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*)\s*(.*)$/u)
+    if (emojiMatch && emojiMatch[2]) {
+      leadingEmoji = emojiMatch[1]
+      label = emojiMatch[2].trim().slice(0, 12)
+    } else {
+      label = taskClean.slice(0, 12)
+      leadingEmoji = pickSemanticEmoji(label, rawUrl)
     }
   }
+
+  // Priority 2: Meaningful page title (BEFORE falling back to domain/brand!)
   if (!label && first?.title) {
-    label = stripOrcaTitlePrefix(first.title).slice(0, 10)
+    const pageTitle = cleanPageTaskTitle(first.title)
+    if (pageTitle) {
+      label = pageTitle
+      leadingEmoji = pickSemanticEmoji(pageTitle, rawUrl)
+    }
   }
-  if (!label) label = 'Orca'
-  if (!hashKey) hashKey = label
+
+  // Priority 3: Readable URL path / search query / host fallback (only when page has no meaningful title)
+  if (!label && rawUrl) {
+    try {
+      const u = new URL(rawUrl)
+      const q = u.searchParams.get('q') || u.searchParams.get('wd') || u.searchParams.get('query') || ''
+      if (q.trim()) {
+        label = q.trim().slice(0, 12)
+        leadingEmoji = '🔍'
+      } else {
+        const host = u.hostname.replace(/^www\./i, '')
+        const brandFallbacks: Array<[RegExp, string]> = [
+          [/^github\.com$/i, 'GitHub'],
+          [/(?:^|\.)google\./i, 'Google'],
+          [/(?:^|\.)baidu\.com$/i, '百度'],
+          [/(?:^|\.)feishu\.cn$|(?:^|\.)larkoffice\.com$/i, '飞书'],
+          [/(?:^|\.)youtube\.com$/i, 'YouTube'],
+          [/(?:^|\.)notion\.so$/i, 'Notion'],
+          [/(?:^|\.)linear\.app$/i, 'Linear']
+        ]
+        for (const [re, brand] of brandFallbacks) {
+          if (re.test(host)) {
+            label = brand
+            break
+          }
+        }
+        if (!label && host) {
+          label = host.split('.')[0]?.slice(0, 12) || host.slice(0, 12)
+        }
+        leadingEmoji = pickSemanticEmoji(label, rawUrl)
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+
+  if (!label) label = '浏览任务'
+  if (!leadingEmoji) leadingEmoji = pickSemanticEmoji(label, rawUrl)
 
   let h = 0
-  for (let i = 0; i < hashKey.length; i++) {
-    h = (h * 31 + hashKey.charCodeAt(i)) >>> 0
+  for (let i = 0; i < label.length; i++) {
+    h = (h * 31 + label.charCodeAt(i)) >>> 0
   }
   const color = mode === 'handoff' ? 'orange' : palette[h % palette.length]
   const countSuffix = operatedTabs.length > 1 ? ` · ${operatedTabs.length}` : ''
-  const icon = mode === 'handoff' ? '✋ ' : '✦ '
+  const icon = mode === 'handoff' ? '✋ ' : `${leadingEmoji} `
   return { title: `${icon}${label}${countSuffix}`, color }
 }
 
@@ -302,6 +348,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   let pinnedProfile: string | null = null
+  let sessionTask: string | null = null
   let pipDismissedByUser = false
   let releaseAllPromise: Promise<StageState> | null = null
   let lastStatusBarKey = ''
@@ -398,7 +445,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               operatedObjs.length > 0
                 ? operatedObjs
                 : [{ title: state.activeTitle, url: state.activeUrl }],
-              mode
+              mode,
+              sessionTask
             )
       let usedScripting = false
       if (extBridge.hasScripting) {
@@ -550,6 +598,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const toClear = [...new Set([...state.operatedTabIds, ...markedTabIds])]
         cancelAutoClose()
         pipDismissedByUser = false
+        sessionTask = null
         if (toClear.length > 0) {
           await applyMarkersToTabs(toClear, 'clear')
         }
@@ -1681,6 +1730,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function handleMcpTool(name: string, args: Record<string, unknown>): Promise<unknown> {
     const optTabId = typeof args.tabId === 'string' && args.tabId ? args.tabId : undefined
     const optProfile = typeof args.profile === 'string' && args.profile.trim() ? args.profile.trim() : undefined
+    if (typeof args.task === 'string' && args.task.trim()) {
+      sessionTask = args.task.trim().slice(0, 24)
+    }
 
     switch (name) {
       case 'chrome_status': {

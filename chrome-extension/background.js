@@ -20,6 +20,7 @@ let reconnectAttempt = 0;
 let reconnectTimer = null;
 let wsPingTimer = null;
 const orcaGroupByWindow = new Map();
+const orcaOwnedGroupIds = new Set();
 const groupedByOrcaTabs = new Set();
 let debuggerQueue = Promise.resolve();
 
@@ -48,9 +49,13 @@ function persistSessionState() {
             lastActiveAt,
             attachedTabId,
             groupedByOrcaTabs: [...groupedByOrcaTabs],
-            orcaGroupByWindow: [...orcaGroupByWindow.entries()]
+            orcaGroupByWindow: [...orcaGroupByWindow.entries()],
+            orcaOwnedGroupIds: [...orcaOwnedGroupIds]
           }
         })
+        .catch?.(() => {});
+      chrome.storage.local
+        .set({ orcaOwnedGroupIds: [...orcaOwnedGroupIds].slice(-20) })
         .catch?.(() => {});
     } catch {
       // ignore
@@ -66,13 +71,17 @@ function persistSessionState() {
 function restoreSessionState() {
   if (sessionRestorePromise) return sessionRestorePromise;
   sessionRestorePromise = (async () => {
-    if (!chrome.storage?.session) {
-      sessionRestored = true;
-      return;
-    }
     try {
-      const res = await chrome.storage.session.get([SESSION_KEY]);
-      const s = res?.[SESSION_KEY];
+      const [sessRes, locRes] = await Promise.all([
+        chrome.storage?.session ? chrome.storage.session.get([SESSION_KEY]).catch(() => ({})) : Promise.resolve({}),
+        chrome.storage?.local ? chrome.storage.local.get(['orcaOwnedGroupIds']).catch(() => ({})) : Promise.resolve({})
+      ]);
+      if (Array.isArray(locRes?.orcaOwnedGroupIds)) {
+        for (const gid of locRes.orcaOwnedGroupIds) {
+          if (typeof gid === 'number') orcaOwnedGroupIds.add(gid);
+        }
+      }
+      const s = sessRes?.[SESSION_KEY];
       if (s && typeof s === 'object') {
         if (focusedWindowId === null && typeof s.focusedWindowId === 'number') focusedWindowId = s.focusedWindowId;
         if (typeof s.lastFocusedAt === 'number' && s.lastFocusedAt > lastFocusedAt) lastFocusedAt = s.lastFocusedAt;
@@ -87,7 +96,13 @@ function restoreSessionState() {
           for (const pair of s.orcaGroupByWindow) {
             if (Array.isArray(pair) && typeof pair[0] === 'number' && typeof pair[1] === 'number' && !orcaGroupByWindow.has(pair[0])) {
               orcaGroupByWindow.set(pair[0], pair[1]);
+              orcaOwnedGroupIds.add(pair[1]);
             }
+          }
+        }
+        if (Array.isArray(s.orcaOwnedGroupIds)) {
+          for (const gid of s.orcaOwnedGroupIds) {
+            if (typeof gid === 'number') orcaOwnedGroupIds.add(gid);
           }
         }
       }
@@ -402,15 +417,17 @@ async function attachTab(tabIdNum) {
 
 const ALLOWED_GROUP_COLORS = new Set(['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange']);
 
-function isOrcaGroupTitle(title) {
+function isOwnedOrcaGroup(groupId, title) {
+  if (typeof groupId === 'number' && orcaOwnedGroupIds.has(groupId)) return true;
   const t = String(title || '').trim();
-  return t.startsWith('✦ ') || t.startsWith('✋ ');
+  return t === '✦ Orca AI' || t === '✋ Orca 待协助';
 }
 
 async function applyTabGroupInternal(tabIds, mode, groupMeta) {
   if (!chrome.tabs.group || !chrome.tabGroups) {
     return { ok: false, unsupported: true };
   }
+  await restoreSessionState();
   if (mode === 'clear') {
     const toUngroup = [];
     for (const id of tabIds) {
@@ -419,11 +436,11 @@ async function applyTabGroupInternal(tabIds, mode, groupMeta) {
         toUngroup.push(id);
         continue;
       }
-      // Recover after SW restart: also ungroup tabs still sitting inside an Orca-owned (✦ / ✋) Tab Group.
+      // Recover after SW restart: ONLY ungroup tabs belonging to exact Orca-owned groupIds (never touch Codex/user groups!).
       const t = await chrome.tabs.get(id).catch(() => null);
       if (t && typeof t.groupId === 'number' && t.groupId !== -1) {
         const g = await chrome.tabGroups.get(t.groupId).catch(() => null);
-        if (g && isOrcaGroupTitle(g.title)) {
+        if (isOwnedOrcaGroup(t.groupId, g?.title)) {
           toUngroup.push(id);
         }
       }
@@ -431,30 +448,32 @@ async function applyTabGroupInternal(tabIds, mode, groupMeta) {
     if (toUngroup.length > 0) {
       await chrome.tabs.ungroup(toUngroup).catch(() => {});
     }
-    if (groupedByOrcaTabs.size === 0) orcaGroupByWindow.clear();
+    if (groupedByOrcaTabs.size === 0) {
+      orcaGroupByWindow.clear();
+    }
     persistSessionState();
     return { ok: true, mode: 'clear' };
   }
   if (tabIds.length > 0) {
     const desiredTitle =
       (groupMeta && typeof groupMeta.title === 'string' && groupMeta.title.trim()) ||
-      (mode === 'handoff' ? '✋ Orca 待协助' : '✦ Orca AI');
+      (mode === 'handoff' ? '✋ 待协助' : '✨ 浏览任务');
     const desiredColor =
       mode === 'handoff'
         ? 'orange'
         : groupMeta && typeof groupMeta.color === 'string' && ALLOWED_GROUP_COLORS.has(groupMeta.color)
           ? groupMeta.color
-          : 'blue';
+          : 'purple';
 
     const byWin = new Map();
     for (const id of tabIds) {
       const t = await chrome.tabs.get(id).catch(() => null);
       if (!t || typeof t.windowId !== 'number') continue;
       let existingOrcaGroup = orcaGroupByWindow.get(t.windowId);
-      // Respect user's own Tab Groups: only group ungrouped tabs or tabs already in an Orca group
+      // Respect user's & Codex's Tab Groups: only group ungrouped tabs or tabs already in an Orca-owned group!
       if (typeof t.groupId === 'number' && t.groupId !== -1 && t.groupId !== existingOrcaGroup) {
         const g = await chrome.tabGroups.get(t.groupId).catch(() => null);
-        if (g && isOrcaGroupTitle(g.title)) {
+        if (isOwnedOrcaGroup(t.groupId, g?.title)) {
           existingOrcaGroup = t.groupId;
           orcaGroupByWindow.set(t.windowId, t.groupId);
         } else {
@@ -470,13 +489,14 @@ async function applyTabGroupInternal(tabIds, mode, groupMeta) {
         const stillExists = await chrome.tabGroups.get(groupId).catch(() => null);
         if (!stillExists) {
           orcaGroupByWindow.delete(winId);
+          orcaOwnedGroupIds.delete(groupId);
           groupId = undefined;
         }
       }
-      // Avoid creating duplicate identical Orca pills in the same window after SW restart
+      // Reuse an existing Orca-owned group in this window rather than spawning duplicate pills
       if (typeof groupId !== 'number' && chrome.tabGroups.query) {
         const winGroups = await chrome.tabGroups.query({ windowId: winId }).catch(() => []);
-        const reusable = winGroups.find((g) => g.title === desiredTitle || g.title === '✦ Orca AI');
+        const reusable = winGroups.find((g) => isOwnedOrcaGroup(g.id, g.title));
         if (reusable && typeof reusable.id === 'number') {
           groupId = reusable.id;
         }
@@ -487,6 +507,7 @@ async function applyTabGroupInternal(tabIds, mode, groupMeta) {
           : await chrome.tabs.group({ tabIds: winTabIds }).catch(() => null);
       if (typeof resolvedGroupId === 'number') {
         orcaGroupByWindow.set(winId, resolvedGroupId);
+        orcaOwnedGroupIds.add(resolvedGroupId);
         for (const id of winTabIds) groupedByOrcaTabs.add(id);
         await chrome.tabGroups
           .update(resolvedGroupId, {

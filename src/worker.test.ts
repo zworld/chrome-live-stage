@@ -771,24 +771,47 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     bridge.close()
   })
 
-  test('deriveTabGroupMeta generates distinct Codex-style site/task titles and colors (and orange for handoff)', () => {
-    const gh = worker.deriveTabGroupMeta([{ title: 'Pull Requests · GitHub', url: 'https://github.com/zworld/chrome-live-stage' }], 'active')
-    const feishu = worker.deriveTabGroupMeta([{ title: '需求评审 - 飞书云文档', url: 'https://bytedance.feishu.cn/docx/abc' }], 'active')
+  test('deriveTabGroupMeta generates Codex-style task-intent emoji titles (explicit task & title-first, never generic ByteDance)', () => {
+    // 1. Explicit agent task with emoji (exact Codex style)
+    const explicit = worker.deriveTabGroupMeta(
+      [{ title: 'Bits Pipeline', url: 'https://bits.bytedance.net/devops/123' }],
+      'active',
+      '🧪 工作台覆盖率验证'
+    )
+    assert.equal(explicit.title, '🧪 工作台覆盖率验证')
+
+    // 2. Explicit agent task without emoji -> auto-picks semantic emoji
+    const explicitNoEmoji = worker.deriveTabGroupMeta(
+      [{ title: 'Governance Form', url: 'https://governance.bytedance.net/form/1' }],
+      'active',
+      '止血表单验证'
+    )
+    assert.equal(explicitNoEmoji.title, '🧪 止血表单验证')
+
+    // 3. No explicit task on internal ByteDance site -> extracts actual page title, NOT "ByteDance"!
+    const bytedInternal = worker.deriveTabGroupMeta(
+      [{ title: '治理任务覆盖率补测 - Bits DevOps', url: 'https://bits.bytedance.net/project/99' }],
+      'active'
+    )
+    assert.equal(bytedInternal.title, '🧪 治理任务覆盖率补测')
+    assert.ok(!bytedInternal.title.includes('ByteDance'))
+
+    // 4. Multi-tab appends count, handoff forces orange + ✋
     const multi = worker.deriveTabGroupMeta(
       [
-        { title: 'Google', url: 'https://www.google.com/search?q=orca' },
-        { title: 'Example Domain', url: 'https://example.com' }
+        { title: '婴儿床跟进 - 飞书云文档', url: 'https://bytedance.feishu.cn/docx/abc' },
+        { title: '比价结果', url: 'https://example.com' }
       ],
       'active'
     )
-    const handoff = worker.deriveTabGroupMeta([{ title: '登录验证', url: 'https://github.com/login' }], 'handoff')
+    assert.equal(multi.title, '📝 婴儿床跟进 · 2')
 
-    assert.equal(gh.title, '✦ GitHub')
-    assert.equal(feishu.title, '✦ 飞书')
-    assert.equal(multi.title, '✦ Google · 2')
-    assert.equal(handoff.title, '✋ GitHub')
+    const handoff = worker.deriveTabGroupMeta(
+      [{ title: '登录验证', url: 'https://github.com/login' }],
+      'handoff',
+      '登录授权'
+    )
+    assert.equal(handoff.title, '✋ 登录授权')
     assert.equal(handoff.color, 'orange')
-    assert.notEqual(gh.title, feishu.title)
-    assert.ok(['blue', 'purple', 'cyan', 'green', 'pink'].includes(gh.color))
   })
 })
