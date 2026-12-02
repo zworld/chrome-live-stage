@@ -27,6 +27,7 @@ export interface ExtensionClientInfo {
   extVersion: string
   hasScripting: boolean
   supportsMultiProfile: boolean
+  supportsMultiTab: boolean
   supportsSyncTabUi: boolean
   needsRefresh: boolean
   email: string
@@ -115,6 +116,7 @@ function toPublicInfo(c: InternalClient, expectedExtVersion?: string): Extension
     extVersion: c.extVersion,
     hasScripting: c.hasScripting,
     supportsMultiProfile: c.supportsMultiProfile,
+    supportsMultiTab: c.supportsMultiTab,
     supportsSyncTabUi: c.supportsSyncTabUi,
     needsRefresh,
     email: c.email,
@@ -212,6 +214,10 @@ export class ChromeExtensionBridge {
 
   get hasScripting(): boolean {
     return this.getActiveInternal()?.hasScripting ?? false
+  }
+
+  get supportsMultiTab(): boolean {
+    return this.getActiveInternal()?.supportsMultiTab ?? false
   }
 
   private publicInfo(c: InternalClient): ExtensionClientInfo {
@@ -536,6 +542,7 @@ export class ChromeExtensionBridge {
       extVersion: '',
       hasScripting: false,
       supportsMultiProfile: false,
+      supportsMultiTab: false,
       supportsSyncTabUi: false,
       needsRefresh: false,
       email: '',
@@ -579,6 +586,7 @@ export class ChromeExtensionBridge {
             : null
         client.hasScripting = Boolean(caps?.scripting)
         client.supportsMultiProfile = Boolean(caps?.multiProfile)
+        client.supportsMultiTab = Boolean(caps?.multiTab)
         client.supportsSyncTabUi = Boolean(caps?.syncTabUi)
         client.needsRefresh = computeClientNeedsRefresh(client, this.callbacks.expectedExtVersion)
         client.tabs = Array.isArray(msg.tabs) ? (msg.tabs as ChromeTabInfo[]) : []
@@ -751,8 +759,12 @@ export class ChromeExtensionBridge {
     return res.tabs || []
   }
 
-  async createTab(url: string): Promise<ChromeTabInfo> {
-    const res = await this.request<{ tab: ChromeTabInfo }>({ action: 'createTab', url })
+  async createTab(url: string, options?: { active?: boolean }): Promise<ChromeTabInfo> {
+    const res = await this.request<{ tab: ChromeTabInfo }>({
+      action: 'createTab',
+      url,
+      ...(typeof options?.active === 'boolean' ? { active: options.active } : {})
+    })
     return res.tab
   }
 
@@ -760,8 +772,12 @@ export class ChromeExtensionBridge {
     await this.request({ action: 'closeTab', tabId })
   }
 
-  async attachTab(tabId: string): Promise<void> {
-    await this.request({ action: 'attachTab', tabId })
+  async attachTab(tabId: string, options?: { activate?: boolean }): Promise<void> {
+    await this.request({
+      action: 'attachTab',
+      tabId,
+      ...(typeof options?.activate === 'boolean' ? { activate: options.activate } : {})
+    })
   }
 
   async focusTab(tabId: string): Promise<void> {
@@ -771,7 +787,7 @@ export class ChromeExtensionBridge {
   async syncTabUi(
     tabIds: string[],
     mode: 'active' | 'handoff' | 'clear',
-    groupMeta?: { title?: string; color?: string }
+    groupMeta?: { title?: string; color?: string; groupKey?: string }
   ): Promise<boolean> {
     if (!this.connected || tabIds.length === 0) return false
     const active = this.getActiveInternal()
@@ -779,7 +795,14 @@ export class ChromeExtensionBridge {
       try {
         const res = await this.requestClient<{ ok?: boolean }>(
           active,
-          { action: 'syncTabUi', tabIds, mode, ...(groupMeta ? { groupTitle: groupMeta.title, groupColor: groupMeta.color } : {}) },
+          {
+            action: 'syncTabUi',
+            tabIds,
+            mode,
+            ...(groupMeta
+              ? { groupTitle: groupMeta.title, groupColor: groupMeta.color, groupKey: groupMeta.groupKey }
+              : {})
+          },
           4000
         )
         return Boolean(res?.ok)
@@ -795,11 +818,18 @@ export class ChromeExtensionBridge {
   async setTabGroup(
     tabIds: string[],
     mode: 'active' | 'handoff' | 'clear',
-    groupMeta?: { title?: string; color?: string }
+    groupMeta?: { title?: string; color?: string; groupKey?: string }
   ): Promise<void> {
     if (!this.connected || tabIds.length === 0) return
     await this.request(
-      { action: 'setTabGroup', tabIds, mode, ...(groupMeta ? { groupTitle: groupMeta.title, groupColor: groupMeta.color } : {}) },
+      {
+        action: 'setTabGroup',
+        tabIds,
+        mode,
+        ...(groupMeta
+          ? { groupTitle: groupMeta.title, groupColor: groupMeta.color, groupKey: groupMeta.groupKey }
+          : {})
+      },
       4000
     ).catch(() => {})
   }
@@ -814,9 +844,9 @@ export class ChromeExtensionBridge {
     }
   }
 
-  async detachTab(): Promise<void> {
+  async detachTab(tabId?: string): Promise<void> {
     if (!this.connected) return
-    await this.request({ action: 'detachTab' }).catch(() => {})
+    await this.request({ action: 'detachTab', ...(tabId ? { tabId } : {}) }).catch(() => {})
   }
 
   async sendCdp(tabId: string | null, method: string, params?: Record<string, unknown>): Promise<unknown> {

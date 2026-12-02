@@ -24,11 +24,11 @@ export interface CdpEndpoint {
 
 export interface CdpClientCallbacks {
   onFrame: (frame: FramePayload) => void
-  onConsole: (entry: ConsoleLogEntry) => void
-  onNetworkError: (entry: NetworkErrorEntry) => void
-  onNavigation: (url: string, title: string) => void
-  onPageLoaded?: () => void
-  onDisconnected: (reason: string) => void
+  onConsole: (entry: ConsoleLogEntry, tabId?: string) => void
+  onNetworkError: (entry: NetworkErrorEntry, tabId?: string) => void
+  onNavigation: (url: string, title: string, tabId?: string) => void
+  onPageLoaded?: (tabId?: string) => void
+  onDisconnected: (reason: string, tabId?: string) => void
   onLog: (msg: string) => void
 }
 
@@ -36,6 +36,19 @@ type PendingCall = {
   resolve: (value: unknown) => void
   reject: (err: Error) => void
   timer: ReturnType<typeof setTimeout>
+}
+
+interface TabSession {
+  tabId: string
+  ws: WebSocket | null
+  pending: Map<number, PendingCall>
+  viewport: { width: number; height: number }
+  devicePreset: DevicePreset
+  streaming: boolean
+  lastFrameAt: number
+  frameTimestamps: number[]
+  requestMeta: Map<string, { method: string; url: string; startedAt: number }>
+  navSettleWaiters: Set<() => void>
 }
 
 export const STREAM_PRESETS: Record<
@@ -263,19 +276,11 @@ export function buildTabMarkerExpression(mode: 'active' | 'handoff' | 'clear'): 
 }
 
 export class CdpPageClient {
-  private ws: WebSocket | null = null
   private nextCmdId = 1
-  private pending = new Map<number, PendingCall>()
   private callbacks: CdpClientCallbacks
-  private streaming = false
+  private sessions = new Map<string, TabSession>()
   private preset: StreamPreset = 'balanced'
-  private devicePreset: DevicePreset = 'auto'
-  private lastFrameAt = 0
-  private frameTimestamps: number[] = []
-  private lastViewport = { width: 1280, height: 800 }
-  private requestMeta = new Map<string, { method: string; url: string; startedAt: number }>()
   private snapshotRefsByTab = new Map<string, Map<string, SnapshotElement>>()
-  private navSettleWaiters = new Set<() => void>()
   private targetStreamSize: { width: number; height: number } | null = null
   private activeEndpoint: CdpEndpoint | null = null
   private activeTabId: string | null = null
@@ -284,6 +289,27 @@ export class CdpPageClient {
 
   constructor(callbacks: CdpClientCallbacks) {
     this.callbacks = callbacks
+  }
+
+  private getSession(tabId?: string | null): TabSession | null {
+    const id = tabId || this.activeTabId
+    if (!id) return null
+    return this.sessions.get(id) || null
+  }
+
+  private createSession(tabId: string, ws: WebSocket | null = null): TabSession {
+    return {
+      tabId,
+      ws,
+      pending: new Map(),
+      viewport: { width: 1280, height: 800 },
+      devicePreset: 'auto',
+      streaming: false,
+      lastFrameAt: 0,
+      frameTimestamps: [],
+      requestMeta: new Map(),
+      navSettleWaiters: new Set()
+    }
   }
 
   setExtensionBridge(bridge: ChromeExtensionBridge | null): void {
@@ -303,12 +329,31 @@ export class CdpPageClient {
   }
 
   get isAttached(): boolean {
-    if (this.isUsingExtension) return this.activeTabId !== null
-    return this.ws !== null && this.ws.readyState === WebSocket.OPEN
+    if (this.activeTabId && this.isTabAttached(this.activeTabId)) return true
+    for (const id of this.sessions.keys()) {
+      if (this.isTabAttached(id)) return true
+    }
+    return false
+  }
+
+  isTabAttached(tabId: string): boolean {
+    const s = this.sessions.get(tabId)
+    if (!s) return false
+    if (this.isUsingExtension) return true
+    return s.ws !== null && s.ws.readyState === WebSocket.OPEN
+  }
+
+  get attachedTabIds(): string[] {
+    return [...this.sessions.keys()].filter((id) => this.isTabAttached(id))
   }
 
   get isStreaming(): boolean {
-    return this.streaming
+    const active = this.getSession(this.activeTabId)
+    if (active?.streaming) return true
+    for (const s of this.sessions.values()) {
+      if (s.streaming) return true
+    }
+    return false
   }
 
   get endpoint(): CdpEndpoint | null {
@@ -320,15 +365,24 @@ export class CdpPageClient {
   }
 
   get viewport(): { width: number; height: number } {
-    return { ...this.lastViewport }
+    return this.getViewport(this.activeTabId)
+  }
+
+  getViewport(tabId?: string | null): { width: number; height: number } {
+    const s = this.getSession(tabId)
+    return s ? { ...s.viewport } : { width: 1280, height: 800 }
   }
 
   get currentDevice(): DevicePreset {
-    return this.devicePreset
+    return this.getDevicePreset(this.activeTabId)
   }
 
-  getRef(ref: string): SnapshotElement | undefined {
-    const key = this.activeTabId || '__default__'
+  getDevicePreset(tabId?: string | null): DevicePreset {
+    return this.getSession(tabId)?.devicePreset || 'auto'
+  }
+
+  getRef(ref: string, tabId?: string | null): SnapshotElement | undefined {
+    const key = tabId || this.activeTabId || '__default__'
     return this.snapshotRefsByTab.get(key)?.get(ref.startsWith('@') ? ref : `@${ref}`)
   }
 
@@ -338,27 +392,30 @@ export class CdpPageClient {
     const nextH = Math.max(240, Math.round(height * scale))
     const prev = this.targetStreamSize
     this.targetStreamSize = { width: nextW, height: nextH }
-    if (this.streaming && this.isAttached && prev) {
+    const active = this.getSession(this.activeTabId)
+    if (active?.streaming && this.isTabAttached(active.tabId) && prev) {
       const dw = Math.abs(nextW - prev.width) / Math.max(1, prev.width)
       const dh = Math.abs(nextH - prev.height) / Math.max(1, prev.height)
       if (dw >= 0.18 || dh >= 0.18) {
-        void this.startScreencast(this.preset).catch(() => {})
+        void this.startScreencast(this.preset, active.tabId).catch(() => {})
       }
     }
   }
 
-  waitForNavigationSettle(timeoutMs = 1500): Promise<void> {
+  waitForNavigationSettle(timeoutMs = 1500, tabId?: string | null): Promise<void> {
+    const session = this.getSession(tabId)
+    if (!session) return Promise.resolve()
     return new Promise((resolve) => {
       let done = false
       const finish = () => {
         if (done) return
         done = true
         clearTimeout(timer)
-        this.navSettleWaiters.delete(finish)
+        session.navSettleWaiters.delete(finish)
         resolve()
       }
       const timer = setTimeout(finish, timeoutMs)
-      this.navSettleWaiters.add(finish)
+      session.navSettleWaiters.add(finish)
     })
   }
 
@@ -391,9 +448,9 @@ export class CdpPageClient {
       })
   }
 
-  async createTab(url = 'about:blank'): Promise<ChromeTabInfo> {
+  async createTab(url = 'about:blank', options?: { active?: boolean }): Promise<ChromeTabInfo> {
     if (this.isUsingExtension && this.extBridge) {
-      return await this.extBridge.createTab(url)
+      return await this.extBridge.createTab(url, options)
     }
     if (!this.activeEndpoint) throw new Error('尚未连接 Chrome')
     const targetUrl = encodeURIComponent(url)
@@ -416,110 +473,166 @@ export class CdpPageClient {
 
   async closeTab(tabId: string): Promise<void> {
     if (this.isUsingExtension && this.extBridge) {
+      this.cleanupLocalSession(tabId)
       await this.extBridge.closeTab(tabId)
-      if (this.activeTabId === tabId) this.resetLocalAttachState()
       return
     }
     if (!this.activeEndpoint) throw new Error('尚未连接 Chrome')
+    this.cleanupLocalSession(tabId)
     await fetch(`http://127.0.0.1:${this.activeEndpoint.port}/json/close/${encodeURIComponent(tabId)}`)
-    if (this.activeTabId === tabId) {
-      this.detach()
-    }
   }
 
   async attachToTab(
     tab: ChromeTabInfo,
     preset: StreamPreset = this.preset,
-    options?: { startStream?: boolean }
+    options?: { startStream?: boolean; makeActive?: boolean; activateInChrome?: boolean }
   ): Promise<void> {
     this.preset = preset
+    const makeActive = options?.makeActive !== false
+    const prevActiveId = this.activeTabId
 
-    if (this.isUsingExtension && this.extBridge) {
-      // Do NOT send an unawaited detachTab() here: background.js's attachTab()
-      // serially detaches the previous tab before attaching the new one.
-      this.resetLocalAttachState()
-      await this.extBridge.attachTab(tab.id)
-      this.activeTabId = tab.id
-    } else {
-      this.detach()
-      if (!tab.webSocketDebuggerUrl) {
-        throw new Error('该标签页未提供 WebSocket 调试地址，可能已被其他 DevTools 占用')
+    // If switching the viewed tab in PiP, pause screencast on the previously viewed tab (keeping it attached for parallel tasks!).
+    if (makeActive && prevActiveId && prevActiveId !== tab.id) {
+      const prevSession = this.sessions.get(prevActiveId)
+      if (prevSession?.streaming) {
+        await this.stopScreencast(prevActiveId).catch(() => {})
       }
+    }
 
-      await new Promise<void>((resolve, reject) => {
-        const ws = new WebSocket(tab.webSocketDebuggerUrl!)
-        const timer = setTimeout(() => {
-          ws.close()
-          reject(new Error('连接 Chrome 标签页 WebSocket 超时'))
-        }, 6000)
+    let session = this.sessions.get(tab.id)
+    const alreadyAttached = Boolean(session && this.isTabAttached(tab.id))
 
-        ws.addEventListener('open', () => {
-          clearTimeout(timer)
-          this.ws = ws
-          this.activeTabId = tab.id
-          resolve()
+    if (!alreadyAttached) {
+      if (this.isUsingExtension && this.extBridge) {
+        // Legacy extension (< v0.4.0) only allows 1 attached tab at a time; clear old local sessions cleanly.
+        if (!this.extBridge.supportsMultiTab && this.sessions.size > 0) {
+          for (const oldId of [...this.sessions.keys()]) {
+            if (oldId !== tab.id) this.cleanupLocalSession(oldId)
+          }
+        }
+        await this.extBridge.attachTab(tab.id, { activate: options?.activateInChrome === true })
+        session = this.createSession(tab.id, null)
+        this.sessions.set(tab.id, session)
+      } else {
+        if (session) this.cleanupLocalSession(tab.id)
+        if (!tab.webSocketDebuggerUrl) {
+          throw new Error('该标签页未提供 WebSocket 调试地址，可能已被其他 DevTools 占用')
+        }
+
+        const ws = await new Promise<WebSocket>((resolve, reject) => {
+          const sock = new WebSocket(tab.webSocketDebuggerUrl!)
+          const timer = setTimeout(() => {
+            sock.close()
+            reject(new Error('连接 Chrome 标签页 WebSocket 超时'))
+          }, 6000)
+
+          sock.addEventListener('open', () => {
+            clearTimeout(timer)
+            resolve(sock)
+          })
+
+          sock.addEventListener('error', () => {
+            clearTimeout(timer)
+            reject(new Error('无法建立 Chrome CDP WebSocket 连接'))
+          })
         })
 
-        ws.addEventListener('error', () => {
-          clearTimeout(timer)
-          reject(new Error('无法建立 Chrome CDP WebSocket 连接'))
-        })
+        session = this.createSession(tab.id, ws)
+        this.sessions.set(tab.id, session)
 
         ws.addEventListener('message', (ev) => {
-          this.handleMessage(String(ev.data))
+          this.handleMessage(tab.id, String(ev.data))
         })
 
         ws.addEventListener('close', () => {
-          if (this.ws === ws) {
-            this.ws = null
-            this.streaming = false
-            this.rejectAllPending(new Error('Chrome 标签页连接已断开'))
-            this.callbacks.onDisconnected('tab_closed')
+          const cur = this.sessions.get(tab.id)
+          if (cur && cur.ws === ws) {
+            this.cleanupLocalSession(tab.id)
+            this.callbacks.onDisconnected('tab_closed', tab.id)
           }
         })
-      })
+      }
+
+      await Promise.allSettled([
+        this.sendForTab(tab.id, 'Page.enable'),
+        this.sendForTab(tab.id, 'Runtime.enable'),
+        this.sendForTab(tab.id, 'Network.enable'),
+        this.sendForTab(tab.id, 'Log.enable')
+      ])
+      await this.refreshViewportMetrics(tab.id)
     }
 
-    await Promise.allSettled([
-      this.send('Page.enable'),
-      this.send('Runtime.enable'),
-      this.send('Network.enable'),
-      this.send('Log.enable')
-    ])
-
-    if (this.devicePreset !== 'auto') {
-      await this.setDevicePreset(this.devicePreset).catch(() => {})
-    }
-    await this.refreshViewportMetrics()
-    if (options?.startStream !== false) {
-      await this.startScreencast(preset)
+    if (makeActive) {
+      this.activeTabId = tab.id
+      if (options?.startStream !== false) {
+        await this.startScreencast(preset, tab.id)
+      }
+    } else if (!this.activeTabId) {
+      this.activeTabId = tab.id
     }
   }
 
-  private resetLocalAttachState(): void {
-    this.streaming = false
-    this.activeTabId = null
-    this.frameTimestamps = []
-    this.requestMeta.clear()
-    if (this.ws) {
-      const old = this.ws
-      this.ws = null
+  private cleanupLocalSession(tabId: string): void {
+    const s = this.sessions.get(tabId)
+    if (!s) return
+    s.streaming = false
+    s.frameTimestamps = []
+    s.requestMeta.clear()
+    for (const fn of [...s.navSettleWaiters]) {
+      try {
+        fn()
+      } catch {
+        // ignore
+      }
+    }
+    s.navSettleWaiters.clear()
+    if (s.ws) {
+      const old = s.ws
+      s.ws = null
       try {
         old.close()
       } catch {
         // ignore
       }
     }
-    this.rejectAllPending(new Error('已断开标签页连接'))
+    this.rejectPendingMap(s.pending, new Error('已断开标签页连接'))
+    this.sessions.delete(tabId)
+    if (this.activeTabId === tabId) {
+      const remaining = [...this.sessions.keys()]
+      this.activeTabId = remaining.length > 0 ? remaining[0] : null
+    }
   }
 
-  handleExternalDetach(): void {
-    this.resetLocalAttachState()
+  private resetAllLocalSessions(): void {
+    for (const id of [...this.sessions.keys()]) {
+      this.cleanupLocalSession(id)
+    }
+    this.activeTabId = null
+  }
+
+  handleExternalDetach(tabId?: string): void {
+    if (tabId) {
+      this.cleanupLocalSession(tabId)
+    } else {
+      this.resetAllLocalSessions()
+    }
+  }
+
+  detachTab(tabId: string): void {
+    const wasExt = this.isUsingExtension
+    const s = this.sessions.get(tabId)
+    if (s?.streaming && this.isTabAttached(tabId)) {
+      void this.sendForTab(tabId, 'Page.stopScreencast').catch(() => {})
+    }
+    this.cleanupLocalSession(tabId)
+    if (wasExt && this.extBridge) {
+      void this.extBridge.detachTab(tabId)
+    }
   }
 
   detach(): void {
     const wasExt = this.isUsingExtension
-    this.resetLocalAttachState()
+    this.resetAllLocalSessions()
     if (wasExt && this.extBridge) {
       void this.extBridge.detachTab()
     }
@@ -531,42 +644,61 @@ export class CdpPageClient {
     this.activeEndpoint = null
   }
 
-  handleExternalCdpEvent(method: string, params: Record<string, unknown>): void {
-    this.dispatchCdpEvent(method, params)
+  handleExternalCdpEvent(
+    tabIdOrMethod: string,
+    methodOrParams: string | Record<string, unknown>,
+    maybeParams?: Record<string, unknown>
+  ): void {
+    if (typeof methodOrParams === 'string') {
+      this.dispatchCdpEvent(tabIdOrMethod || this.activeTabId || '', methodOrParams, maybeParams || {})
+    } else {
+      this.dispatchCdpEvent(this.activeTabId || '', tabIdOrMethod, methodOrParams || {})
+    }
   }
 
-  async setDevicePreset(device: DevicePreset): Promise<{ width: number; height: number }> {
-    this.devicePreset = device
-    if (!this.isAttached) return this.lastViewport
+  async setDevicePreset(device: DevicePreset, tabId?: string | null): Promise<{ width: number; height: number }> {
+    const targetId = tabId || this.activeTabId
+    const session = this.getSession(targetId)
+    if (!targetId || !session || !this.isTabAttached(targetId)) {
+      return this.getViewport(targetId)
+    }
+    session.devicePreset = device
     if (device === 'auto') {
-      await this.send('Emulation.clearDeviceMetricsOverride').catch(() => {})
-      await this.send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {})
+      await this.sendForTab(targetId, 'Emulation.clearDeviceMetricsOverride').catch(() => {})
+      await this.sendForTab(targetId, 'Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {})
     } else {
       const spec = DEVICE_PRESETS[device]
-      await this.send('Emulation.setDeviceMetricsOverride', {
+      await this.sendForTab(targetId, 'Emulation.setDeviceMetricsOverride', {
         width: spec.width,
         height: spec.height,
         deviceScaleFactor: spec.deviceScaleFactor,
         mobile: spec.mobile
       })
-      await this.send('Emulation.setTouchEmulationEnabled', { enabled: spec.mobile }).catch(() => {})
-      this.lastViewport = { width: spec.width, height: spec.height }
+      await this.sendForTab(targetId, 'Emulation.setTouchEmulationEnabled', { enabled: spec.mobile }).catch(() => {})
+      session.viewport = { width: spec.width, height: spec.height }
     }
-    await this.refreshViewportMetrics()
-    await this.startScreencast(this.preset)
-    return this.lastViewport
+    await this.refreshViewportMetrics(targetId)
+    if (session.streaming) {
+      await this.startScreencast(this.preset, targetId)
+    }
+    return { ...session.viewport }
   }
 
-  scheduleBootstrapFrame(delayMs = 140): void {
-    const tabAtStart = this.activeTabId
+  scheduleBootstrapFrame(delayMs = 140, tabId?: string | null): void {
+    const tabAtStart = tabId || this.activeTabId
     if (!tabAtStart) return
+    const session = this.sessions.get(tabAtStart)
+    if (!session) return
     const cfg = STREAM_PRESETS[this.preset]
-    const sentAtStart = this.lastFrameAt
+    const sentAtStart = session.lastFrameAt
     setTimeout(() => {
-      if (!this.streaming || !this.isAttached || this.activeTabId !== tabAtStart) return
-      if (this.lastFrameAt > sentAtStart) return
+      const cur = this.sessions.get(tabAtStart)
+      if (!cur || !cur.streaming || !this.isTabAttached(tabAtStart) || this.activeTabId !== tabAtStart) return
+      if (cur.lastFrameAt > sentAtStart) return
       const trySnap = async (q: number): Promise<string | null> => {
-        const res = (await this.send('Page.captureScreenshot', { format: 'jpeg', quality: q })) as { data?: string }
+        const res = (await this.sendForTab(tabAtStart, 'Page.captureScreenshot', { format: 'jpeg', quality: q })) as {
+          data?: string
+        }
         return res?.data || null
       }
       void trySnap(Math.min(52, cfg.quality))
@@ -579,12 +711,12 @@ export class CdpPageClient {
             finalData = smaller
           }
           const now = Date.now()
-          this.lastFrameAt = now
+          cur.lastFrameAt = now
           this.callbacks.onFrame({
             tabId: tabAtStart,
             data: finalData,
-            width: this.lastViewport.width,
-            height: this.lastViewport.height,
+            width: cur.viewport.width,
+            height: cur.viewport.height,
             fps: 1,
             timestamp: now
           })
@@ -593,13 +725,44 @@ export class CdpPageClient {
     }, delayMs)
   }
 
-  async startScreencast(preset: StreamPreset): Promise<void> {
+  async captureTabThumbnail(tabId: string, quality = 40): Promise<FramePayload | null> {
+    const s = this.sessions.get(tabId)
+    if (!s || !this.isTabAttached(tabId)) return null
+    try {
+      const res = (await this.sendForTab(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality }, 4500)) as {
+        data?: string
+      }
+      const data = res?.data || ''
+      if (!data || data.length > MAX_FRAME_BASE64_BYTES) return null
+      return {
+        tabId,
+        data,
+        width: s.viewport.width,
+        height: s.viewport.height,
+        fps: 1,
+        timestamp: Date.now()
+      }
+    } catch {
+      return null
+    }
+  }
+
+  async startScreencast(preset: StreamPreset, tabId?: string | null): Promise<void> {
     this.preset = preset
-    if (!this.isAttached) return
+    const targetId = tabId || this.activeTabId
+    const session = this.getSession(targetId)
+    if (!targetId || !session || !this.isTabAttached(targetId)) return
+    // Ensure only the viewed tab streams screencast to keep CPU usage minimal.
+    for (const [otherId, other] of this.sessions.entries()) {
+      if (otherId !== targetId && other.streaming) {
+        other.streaming = false
+        void this.sendForTab(otherId, 'Page.stopScreencast').catch(() => {})
+      }
+    }
     const cfg = STREAM_PRESETS[preset]
-    if (this.streaming) {
+    if (session.streaming) {
       try {
-        await this.send('Page.stopScreencast')
+        await this.sendForTab(targetId, 'Page.stopScreencast')
       } catch {
         // ignore if not started
       }
@@ -610,28 +773,45 @@ export class CdpPageClient {
     const maxHeight = this.targetStreamSize
       ? Math.min(cfg.maxHeight, Math.max(280, this.targetStreamSize.height))
       : cfg.maxHeight
-    this.lastFrameAt = 0
-    await this.send('Page.startScreencast', {
+    session.lastFrameAt = 0
+    await this.sendForTab(targetId, 'Page.startScreencast', {
       format: 'jpeg',
       quality: cfg.quality,
       maxWidth,
       maxHeight,
       everyNthFrame: 1
     })
-    this.streaming = true
-    this.scheduleBootstrapFrame(140)
+    session.streaming = true
+    this.scheduleBootstrapFrame(140, targetId)
   }
 
-  async stopScreencast(): Promise<void> {
-    this.streaming = false
-    if (!this.isAttached) return
-    await this.send('Page.stopScreencast').catch(() => {})
+  async stopScreencast(tabId?: string | null): Promise<void> {
+    if (tabId) {
+      const s = this.sessions.get(tabId)
+      if (!s) return
+      s.streaming = false
+      if (!this.isTabAttached(tabId)) return
+      await this.sendForTab(tabId, 'Page.stopScreencast').catch(() => {})
+      return
+    }
+    const jobs: Promise<unknown>[] = []
+    for (const [id, s] of this.sessions.entries()) {
+      if (s.streaming) {
+        s.streaming = false
+        if (this.isTabAttached(id)) {
+          jobs.push(this.sendForTab(id, 'Page.stopScreencast').catch(() => {}))
+        }
+      }
+    }
+    await Promise.allSettled(jobs)
   }
 
-  async refreshViewportMetrics(): Promise<{ width: number; height: number }> {
-    if (!this.isAttached) return this.lastViewport
+  async refreshViewportMetrics(tabId?: string | null): Promise<{ width: number; height: number }> {
+    const targetId = tabId || this.activeTabId
+    const session = this.getSession(targetId)
+    if (!targetId || !session || !this.isTabAttached(targetId)) return this.getViewport(targetId)
     try {
-      const metrics = (await this.send('Page.getLayoutMetrics')) as {
+      const metrics = (await this.sendForTab(targetId, 'Page.getLayoutMetrics')) as {
         cssVisualViewport?: { clientWidth?: number; clientHeight?: number }
         layoutViewport?: { clientWidth?: number; clientHeight?: number }
       }
@@ -641,33 +821,44 @@ export class CdpPageClient {
       const h = Math.round(
         metrics.cssVisualViewport?.clientHeight || metrics.layoutViewport?.clientHeight || 800
       )
-      if (w > 0 && h > 0) this.lastViewport = { width: w, height: h }
+      if (w > 0 && h > 0) session.viewport = { width: w, height: h }
     } catch {
       // keep previous metrics
     }
-    return this.lastViewport
+    return { ...session.viewport }
   }
 
-  async send(method: string, params?: Record<string, unknown>, timeoutMs = 15_000): Promise<unknown> {
+  async sendForTab(
+    tabId: string | null | undefined,
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs = 15_000
+  ): Promise<unknown> {
+    const targetId = tabId || this.activeTabId
     if (this.isUsingExtension && this.extBridge) {
-      return await this.extBridge.sendCdp(this.activeTabId, method, params)
+      return await this.extBridge.sendCdp(targetId, method, params)
     }
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    const session = this.getSession(targetId)
+    if (!session || !session.ws || session.ws.readyState !== WebSocket.OPEN) {
       throw new Error('未连接到 Chrome 标签页')
     }
     const id = this.nextCmdId++
     return await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(id)
+        session.pending.delete(id)
         reject(new Error(`CDP 命令超时: ${method}`))
       }, timeoutMs)
 
-      this.pending.set(id, { resolve, reject, timer })
-      this.ws!.send(JSON.stringify({ id, method, params: params || {} }))
+      session.pending.set(id, { resolve, reject, timer })
+      session.ws!.send(JSON.stringify({ id, method, params: params || {} }))
     })
   }
 
-  async navigate(url: string): Promise<{ url: string }> {
+  async send(method: string, params?: Record<string, unknown>, timeoutMs = 15_000, tabId?: string | null): Promise<unknown> {
+    return await this.sendForTab(tabId, method, params, timeoutMs)
+  }
+
+  async navigate(url: string, tabId?: string | null): Promise<{ url: string }> {
     let normalized = url.trim()
     if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(normalized)) {
       normalized =
@@ -675,33 +866,34 @@ export class CdpPageClient {
           ? `https://${normalized}`
           : `https://www.google.com/search?q=${encodeURIComponent(normalized)}`
     }
-    await this.send('Page.navigate', { url: normalized })
+    await this.sendForTab(tabId, 'Page.navigate', { url: normalized })
     return { url: normalized }
   }
 
-  async history(direction: 'back' | 'forward'): Promise<void> {
-    const res = (await this.send('Page.getNavigationHistory')) as {
+  async history(direction: 'back' | 'forward', tabId?: string | null): Promise<void> {
+    const res = (await this.sendForTab(tabId, 'Page.getNavigationHistory')) as {
       currentIndex: number
       entries: { id: number }[]
     }
     const nextIdx = direction === 'back' ? res.currentIndex - 1 : res.currentIndex + 1
     if (nextIdx >= 0 && nextIdx < res.entries.length) {
-      await this.send('Page.navigateToHistoryEntry', { entryId: res.entries[nextIdx].id })
+      await this.sendForTab(tabId, 'Page.navigateToHistoryEntry', { entryId: res.entries[nextIdx].id })
     }
   }
 
-  async reload(): Promise<void> {
-    await this.send('Page.reload')
+  async reload(tabId?: string | null): Promise<void> {
+    await this.sendForTab(tabId, 'Page.reload')
   }
 
-  async setTabVisualMarker(mode: 'active' | 'handoff' | 'clear'): Promise<void> {
-    if (!this.isAttached) return
-    await this.evalJs(buildTabMarkerExpression(mode)).catch(() => {})
+  async setTabVisualMarker(mode: 'active' | 'handoff' | 'clear', tabId?: string | null): Promise<void> {
+    const targetId = tabId || this.activeTabId
+    if (!targetId || !this.isTabAttached(targetId)) return
+    await this.evalJs(buildTabMarkerExpression(mode), targetId).catch(() => {})
   }
 
   async setTabVisualMarkerOnTab(tab: ChromeTabInfo, mode: 'active' | 'handoff' | 'clear'): Promise<void> {
-    if (tab.id === this.activeTabId && this.isAttached) {
-      await this.setTabVisualMarker(mode)
+    if (this.isTabAttached(tab.id)) {
+      await this.setTabVisualMarker(mode, tab.id)
       return
     }
     if (this.isUsingExtension && this.extBridge) {
@@ -753,15 +945,18 @@ export class CdpPageClient {
     })
   }
 
-  async dispatchMouse(input: {
-    type: 'mousePressed' | 'mouseReleased' | 'mouseMoved'
-    x: number
-    y: number
-    button?: 'left' | 'right' | 'middle' | 'none'
-    buttons?: number
-    clickCount?: number
-  }): Promise<void> {
-    await this.send('Input.dispatchMouseEvent', {
+  async dispatchMouse(
+    input: {
+      type: 'mousePressed' | 'mouseReleased' | 'mouseMoved'
+      x: number
+      y: number
+      button?: 'left' | 'right' | 'middle' | 'none'
+      buttons?: number
+      clickCount?: number
+    },
+    tabId?: string | null
+  ): Promise<void> {
+    await this.sendForTab(tabId, 'Input.dispatchMouseEvent', {
       type: input.type,
       x: Math.round(input.x),
       y: Math.round(input.y),
@@ -771,14 +966,14 @@ export class CdpPageClient {
     })
   }
 
-  async clickAt(x: number, y: number, clickCount = 1): Promise<void> {
-    await this.dispatchMouse({ type: 'mouseMoved', x, y, button: 'none', clickCount: 0 })
-    await this.dispatchMouse({ type: 'mousePressed', x, y, button: 'left', clickCount })
-    await this.dispatchMouse({ type: 'mouseReleased', x, y, button: 'left', clickCount })
+  async clickAt(x: number, y: number, clickCount = 1, tabId?: string | null): Promise<void> {
+    await this.dispatchMouse({ type: 'mouseMoved', x, y, button: 'none', clickCount: 0 }, tabId)
+    await this.dispatchMouse({ type: 'mousePressed', x, y, button: 'left', clickCount }, tabId)
+    await this.dispatchMouse({ type: 'mouseReleased', x, y, button: 'left', clickCount }, tabId)
   }
 
-  async dispatchWheel(x: number, y: number, deltaX: number, deltaY: number): Promise<void> {
-    await this.send('Input.dispatchMouseEvent', {
+  async dispatchWheel(x: number, y: number, deltaX: number, deltaY: number, tabId?: string | null): Promise<void> {
+    await this.sendForTab(tabId, 'Input.dispatchMouseEvent', {
       type: 'mouseWheel',
       x: Math.round(x),
       y: Math.round(y),
@@ -787,16 +982,19 @@ export class CdpPageClient {
     })
   }
 
-  async dispatchKey(input: {
-    type: 'keyDown' | 'keyUp'
-    key: string
-    code?: string
-    text?: string
-    windowsVirtualKeyCode?: number
-    modifiers?: number
-    commands?: string[]
-  }): Promise<void> {
-    await this.send('Input.dispatchKeyEvent', {
+  async dispatchKey(
+    input: {
+      type: 'keyDown' | 'keyUp'
+      key: string
+      code?: string
+      text?: string
+      windowsVirtualKeyCode?: number
+      modifiers?: number
+      commands?: string[]
+    },
+    tabId?: string | null
+  ): Promise<void> {
+    await this.sendForTab(tabId, 'Input.dispatchKeyEvent', {
       type: input.type,
       key: input.key,
       code: input.code,
@@ -807,7 +1005,7 @@ export class CdpPageClient {
     })
   }
 
-  async pressNamedKey(key: string, modifiers = 0): Promise<void> {
+  async pressNamedKey(key: string, modifiers = 0, tabId?: string | null): Promise<void> {
     const map: Record<string, { code: string; vk: number; text?: string }> = {
       Enter: { code: 'Enter', vk: 13, text: '\r' },
       Return: { code: 'Enter', vk: 13, text: '\r' },
@@ -843,30 +1041,36 @@ export class CdpPageClient {
       else if (lower === 'z') commands = [shift ? 'redo' : 'undo']
     }
 
-    await this.dispatchKey({
-      type: 'keyDown',
-      key: resolvedKey,
-      code: info.code,
-      windowsVirtualKeyCode: info.vk,
-      modifiers,
-      commands,
-      text: modifiers ? undefined : info.text
-    })
-    await this.dispatchKey({
-      type: 'keyUp',
-      key: resolvedKey,
-      code: info.code,
-      windowsVirtualKeyCode: info.vk,
-      modifiers
-    })
+    await this.dispatchKey(
+      {
+        type: 'keyDown',
+        key: resolvedKey,
+        code: info.code,
+        windowsVirtualKeyCode: info.vk,
+        modifiers,
+        commands,
+        text: modifiers ? undefined : info.text
+      },
+      tabId
+    )
+    await this.dispatchKey(
+      {
+        type: 'keyUp',
+        key: resolvedKey,
+        code: info.code,
+        windowsVirtualKeyCode: info.vk,
+        modifiers
+      },
+      tabId
+    )
   }
 
-  async insertText(text: string): Promise<void> {
-    await this.send('Input.insertText', { text })
+  async insertText(text: string, tabId?: string | null): Promise<void> {
+    await this.sendForTab(tabId, 'Input.insertText', { text })
   }
 
-  async evalJs<T = unknown>(expression: string): Promise<T> {
-    const res = (await this.send('Runtime.evaluate', {
+  async evalJs<T = unknown>(expression: string, tabId?: string | null): Promise<T> {
+    const res = (await this.sendForTab(tabId, 'Runtime.evaluate', {
       expression,
       returnByValue: true,
       awaitPromise: true
@@ -882,10 +1086,12 @@ export class CdpPageClient {
     return res.result?.value as T
   }
 
-  async getPageSnapshot(maxElements = 80): Promise<PageSnapshot> {
-    await this.refreshViewportMetrics()
+  async getPageSnapshot(maxElements = 80, tabId?: string | null): Promise<PageSnapshot> {
+    const targetId = tabId || this.activeTabId
+    await this.refreshViewportMetrics(targetId)
     const limit = Math.max(10, Math.min(200, maxElements))
-    const snapshot = await this.evalJs<PageSnapshot>(`(() => {
+    const snapshot = await this.evalJs<PageSnapshot>(
+      `(() => {
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 800;
       const interactiveSel = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="textbox"],[contenteditable="true"],[onclick]';
@@ -998,35 +1204,44 @@ export class CdpPageClient {
         elements,
         textPreview
       };
-    })()`)
+    })()`,
+      targetId
+    )
 
     snapshot.title = stripOrcaTitlePrefix(snapshot.title || '')
-    const tabKey = this.activeTabId || '__default__'
+    const tabKey = targetId || '__default__'
     const map = new Map<string, SnapshotElement>()
     for (const el of snapshot.elements || []) {
       map.set(el.ref, el)
     }
     this.snapshotRefsByTab.set(tabKey, map)
-    if (this.snapshotRefsByTab.size > 16) {
+    if (this.snapshotRefsByTab.size > 24) {
       const oldest = this.snapshotRefsByTab.keys().next().value
       if (oldest && oldest !== tabKey) this.snapshotRefsByTab.delete(oldest)
     }
-    this.lastViewport = snapshot.viewport
+    const session = this.getSession(targetId)
+    if (session && snapshot.viewport?.width > 0 && snapshot.viewport?.height > 0) {
+      session.viewport = snapshot.viewport
+    }
     return snapshot
   }
 
-  async resolveTargetPoint(target: {
-    ref?: string
-    selector?: string
-    x?: number
-    y?: number
-  }): Promise<{
+  async resolveTargetPoint(
+    target: {
+      ref?: string
+      selector?: string
+      x?: number
+      y?: number
+    },
+    tabId?: string | null
+  ): Promise<{
     x: number
     y: number
     label: string
     isPassword?: boolean
     box?: { x: number; y: number; width: number; height: number }
   }> {
+    const targetId = tabId || this.activeTabId
     if (typeof target.x === 'number' && typeof target.y === 'number') {
       return { x: target.x, y: target.y, label: `(${Math.round(target.x)}, ${Math.round(target.y)})` }
     }
@@ -1094,11 +1309,11 @@ export class CdpPageClient {
         label: string
         isPassword: boolean
         box: { x: number; y: number; width: number; height: number }
-      } | null>(buildResolveScript(`[data-orca-ref="${escapedRef}"]`, ` (${normalized})`)).catch(() => null)
+      } | null>(buildResolveScript(`[data-orca-ref="${escapedRef}"]`, ` (${normalized})`), targetId).catch(() => null)
 
       if (live) return live
 
-      const tabKey = this.activeTabId || '__default__'
+      const tabKey = targetId || '__default__'
       const found = this.snapshotRefsByTab.get(tabKey)?.get(normalized)
       if (!found) {
         throw new Error(`未找到元素引用 ${normalized}，请先调用 chrome_snapshot 获取最新页面元素`)
@@ -1123,15 +1338,16 @@ export class CdpPageClient {
         label: string
         isPassword: boolean
         box: { x: number; y: number; width: number; height: number }
-      } | null>(buildResolveScript(target.selector, ''))
+      } | null>(buildResolveScript(target.selector, ''), targetId)
       if (!found) throw new Error(`未匹配到选择器: ${target.selector}`)
       return found
     }
     throw new Error('请提供 ref、selector 或 (x, y) 坐标')
   }
 
-  async inspectAt(x: number, y: number): Promise<InspectResult | null> {
-    const raw = await this.evalJs<InspectResult | null>(`(() => {
+  async inspectAt(x: number, y: number, tabId?: string | null): Promise<InspectResult | null> {
+    const raw = await this.evalJs<InspectResult | null>(
+      `(() => {
       const el = document.elementFromPoint(${Math.round(x)}, ${Math.round(y)});
       if (!el) return null;
       const r = el.getBoundingClientRect();
@@ -1153,24 +1369,26 @@ export class CdpPageClient {
       const href = el.getAttribute('href');
       if (href) res.href = href;
       return res;
-    })()`)
+    })()`,
+      tabId
+    )
     return raw
   }
 
-  async captureScreenshotPng(): Promise<string> {
-    const res = (await this.send('Page.captureScreenshot', { format: 'png' })) as { data: string }
+  async captureScreenshotPng(tabId?: string | null): Promise<string> {
+    const res = (await this.sendForTab(tabId, 'Page.captureScreenshot', { format: 'png' })) as { data: string }
     return res.data
   }
 
-  private rejectAllPending(err: Error): void {
-    for (const [, p] of this.pending) {
+  private rejectPendingMap(map: Map<number, PendingCall>, err: Error): void {
+    for (const [, p] of map) {
       clearTimeout(p.timer)
       p.reject(err)
     }
-    this.pending.clear()
+    map.clear()
   }
 
-  private handleMessage(raw: string): void {
+  private handleMessage(tabId: string, raw: string): void {
     let msg: {
       id?: number
       method?: string
@@ -1184,10 +1402,13 @@ export class CdpPageClient {
       return
     }
 
+    const session = this.sessions.get(tabId)
+    if (!session) return
+
     if (typeof msg.id === 'number') {
-      const pending = this.pending.get(msg.id)
+      const pending = session.pending.get(msg.id)
       if (!pending) return
-      this.pending.delete(msg.id)
+      session.pending.delete(msg.id)
       clearTimeout(pending.timer)
       if (msg.error) {
         pending.reject(new Error(msg.error.message || 'CDP error'))
@@ -1198,34 +1419,38 @@ export class CdpPageClient {
     }
 
     if (!msg.method) return
-    this.dispatchCdpEvent(msg.method, msg.params || {})
+    this.dispatchCdpEvent(tabId, msg.method, msg.params || {})
   }
 
-  private dispatchCdpEvent(method: string, p: Record<string, unknown>): void {
+  private dispatchCdpEvent(tabId: string, method: string, p: Record<string, unknown>): void {
+    const targetId = tabId || this.activeTabId || ''
+    const session = targetId ? this.sessions.get(targetId) : undefined
+
     if (method === 'Page.screencastFrame') {
       const sessionId = Number(p.sessionId)
       const data = String(p.data || '')
       const meta = (p.metadata || {}) as { deviceWidth?: number; deviceHeight?: number }
-      void this.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
+      void this.sendForTab(targetId, 'Page.screencastFrameAck', { sessionId }).catch(() => {})
 
+      if (!session) return
       const now = Date.now()
       const minInterval = STREAM_PRESETS[this.preset].minFrameIntervalMs
-      if (now - this.lastFrameAt < minInterval) return
+      if (now - session.lastFrameAt < minInterval) return
       if (data.length === 0 || data.length > MAX_FRAME_BASE64_BYTES) return
-      this.lastFrameAt = now
+      session.lastFrameAt = now
 
-      this.frameTimestamps.push(now)
+      session.frameTimestamps.push(now)
       const cutoff = now - 2000
-      while (this.frameTimestamps.length > 0 && this.frameTimestamps[0] < cutoff) {
-        this.frameTimestamps.shift()
+      while (session.frameTimestamps.length > 0 && session.frameTimestamps[0] < cutoff) {
+        session.frameTimestamps.shift()
       }
-      const fps = Math.max(1, Math.round(this.frameTimestamps.length / 2))
+      const fps = Math.max(1, Math.round(session.frameTimestamps.length / 2))
 
-      const width = Math.round(meta.deviceWidth || this.lastViewport.width)
-      const height = Math.round(meta.deviceHeight || this.lastViewport.height)
-      if (width > 0 && height > 0) this.lastViewport = { width, height }
+      const width = Math.round(meta.deviceWidth || session.viewport.width)
+      const height = Math.round(meta.deviceHeight || session.viewport.height)
+      if (width > 0 && height > 0) session.viewport = { width, height }
       this.callbacks.onFrame({
-        ...(this.activeTabId ? { tabId: this.activeTabId } : {}),
+        ...(targetId ? { tabId: targetId } : {}),
         data,
         width,
         height,
@@ -1238,9 +1463,9 @@ export class CdpPageClient {
     if (method === 'Page.frameNavigated') {
       const frame = p.frame as { parentId?: string; url?: string } | undefined
       if (frame && !frame.parentId && frame.url) {
-        this.callbacks.onNavigation(frame.url, '')
-        if (this.streaming) {
-          this.scheduleBootstrapFrame(240)
+        this.callbacks.onNavigation(frame.url, '', targetId || undefined)
+        if (session?.streaming) {
+          this.scheduleBootstrapFrame(240, targetId)
         }
       }
       return
@@ -1251,20 +1476,22 @@ export class CdpPageClient {
       method === 'Page.loadEventFired' ||
       method === 'Page.navigatedWithinDocument'
     ) {
-      for (const fn of [...this.navSettleWaiters]) {
-        try {
-          fn()
-        } catch {
-          // ignore
+      if (session) {
+        for (const fn of [...session.navSettleWaiters]) {
+          try {
+            fn()
+          } catch {
+            // ignore
+          }
         }
       }
       if (method === 'Page.navigatedWithinDocument' && typeof p.url === 'string' && p.url) {
-        this.callbacks.onNavigation(p.url, '')
+        this.callbacks.onNavigation(p.url, '', targetId || undefined)
       } else {
-        this.callbacks.onPageLoaded?.()
+        this.callbacks.onPageLoaded?.(targetId || undefined)
       }
-      if (this.streaming) {
-        this.scheduleBootstrapFrame(120)
+      if (session?.streaming) {
+        this.scheduleBootstrapFrame(120, targetId)
       }
       return
     }
@@ -1286,7 +1513,7 @@ export class CdpPageClient {
               : type === 'debug'
                 ? 'debug'
                 : 'log'
-      this.callbacks.onConsole({ id: nextId('con'), level, text, timestamp: Date.now() })
+      this.callbacks.onConsole({ id: nextId('con'), level, text, timestamp: Date.now() }, targetId || undefined)
       return
     }
 
@@ -1296,18 +1523,19 @@ export class CdpPageClient {
         exception?: { description?: string }
       }
       const text = (details.exception?.description || details.text || 'Uncaught exception').slice(0, 400)
-      this.callbacks.onConsole({ id: nextId('con'), level: 'error', text, timestamp: Date.now() })
+      this.callbacks.onConsole({ id: nextId('con'), level: 'error', text, timestamp: Date.now() }, targetId || undefined)
       return
     }
 
     if (method === 'Network.requestWillBeSent') {
+      if (!session) return
       const reqId = String(p.requestId || '')
       const req = (p.request || {}) as { method?: string; url?: string }
       if (reqId && req.url) {
-        this.requestMeta.set(reqId, { method: req.method || 'GET', url: req.url, startedAt: Date.now() })
-        if (this.requestMeta.size > 300) {
-          const firstKey = this.requestMeta.keys().next().value
-          if (firstKey) this.requestMeta.delete(firstKey)
+        session.requestMeta.set(reqId, { method: req.method || 'GET', url: req.url, startedAt: Date.now() })
+        if (session.requestMeta.size > 300) {
+          const firstKey = session.requestMeta.keys().next().value
+          if (firstKey) session.requestMeta.delete(firstKey)
         }
       }
       return
@@ -1317,7 +1545,7 @@ export class CdpPageClient {
       const reqId = String(p.requestId || '')
       const resp = (p.response || {}) as { status?: number; statusText?: string; url?: string }
       if (typeof resp.status === 'number' && resp.status >= 400) {
-        const meta = this.requestMeta.get(reqId)
+        const meta = session?.requestMeta.get(reqId)
         const entry: NetworkErrorEntry = {
           id: nextId('net'),
           method: meta?.method || 'GET',
@@ -1327,14 +1555,14 @@ export class CdpPageClient {
           timestamp: Date.now()
         }
         if (meta?.startedAt) entry.durationMs = Math.max(0, Date.now() - meta.startedAt)
-        this.callbacks.onNetworkError(entry)
+        this.callbacks.onNetworkError(entry, targetId || undefined)
       }
       return
     }
 
     if (method === 'Network.loadingFailed') {
       const reqId = String(p.requestId || '')
-      const meta = this.requestMeta.get(reqId)
+      const meta = session?.requestMeta.get(reqId)
       const reason = String(p.errorText || 'Network error')
       if (reason === 'net::ERR_ABORTED') return
       const entry: NetworkErrorEntry = {
@@ -1346,7 +1574,7 @@ export class CdpPageClient {
         timestamp: Date.now()
       }
       if (meta?.startedAt) entry.durationMs = Math.max(0, Date.now() - meta.startedAt)
-      this.callbacks.onNetworkError(entry)
+      this.callbacks.onNetworkError(entry, targetId || undefined)
     }
   }
 }

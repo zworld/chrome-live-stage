@@ -42,6 +42,7 @@ import type {
   SnapshotElement,
   StageState,
   StreamPreset,
+  TaskStageSummary,
   UiMode
 } from './protocol'
 import type { SimpleWsClient } from './ws-server'
@@ -271,7 +272,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let shuttingDown = false
   let autoCloseGraceTimer: ReturnType<typeof setTimeout> | null = null
   let autoCloseTimer: ReturnType<typeof setInterval> | null = null
-  let aiQueue: Promise<unknown> = Promise.resolve()
+  const tabQueues = new Map<string, Promise<unknown>>()
+  const tabInFlightCount = new Map<string, number>()
+  const tabTaskMeta = new Map<string, { taskKey: string; taskLabel: string }>()
+  const taskLastTab = new Map<string, string>()
+  const taskStatusText = new Map<string, string>()
+  const tabDiagnostics = new Map<string, { consoleLogs: ConsoleLogEntry[]; networkErrors: NetworkErrorEntry[] }>()
+  const bgThumbTimers = new Map<string, ReturnType<typeof setTimeout>>()
   let aiInFlightCount = 0
 
   try {
@@ -385,6 +392,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     uiMode: savedUiMode,
     activeTabId: null,
     operatedTabIds: [],
+    busyTabIds: [],
+    activeTasks: [],
     activeUrl: '',
     activeTitle: '',
     viewportWidth: 1280,
@@ -405,10 +414,91 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     lastError: null
   }
 
+  function bindTabToTask(tabId: string, taskKey?: string | null, taskLabel?: string | null): void {
+    if (!tabId) return
+    const cleanKey = typeof taskKey === 'string' ? taskKey.trim().slice(0, 32) : ''
+    const cleanLabel = typeof taskLabel === 'string' ? taskLabel.trim().slice(0, 24) : ''
+    if (cleanKey || cleanLabel) {
+      const resolvedKey = cleanKey || cleanLabel
+      const resolvedLabel = cleanLabel || tabTaskMeta.get(tabId)?.taskLabel || cleanKey
+      tabTaskMeta.set(tabId, { taskKey: resolvedKey, taskLabel: resolvedLabel })
+      taskLastTab.set(resolvedKey, tabId)
+    } else {
+      const existing = tabTaskMeta.get(tabId)
+      if (existing) {
+        taskLastTab.set(existing.taskKey, tabId)
+      }
+    }
+  }
+
+  function buildActiveTaskSummaries(): TaskStageSummary[] {
+    const mode: 'active' | 'handoff' = state.humanRequestReason || state.aiPaused ? 'handoff' : 'active'
+    const grouped = new Map<string, { taskLabel: string; tabIds: string[] }>()
+    for (const id of state.operatedTabIds) {
+      const meta = tabTaskMeta.get(id)
+      const key = meta?.taskKey || (state.operatedTabIds.length > 1 ? `tab:${id}` : sessionTask || '__default__')
+      const label = meta?.taskLabel || (state.operatedTabIds.length > 1 ? '' : sessionTask || '')
+      const cur = grouped.get(key)
+      if (cur) {
+        cur.tabIds.push(id)
+        if (!cur.taskLabel && label) cur.taskLabel = label
+      } else {
+        grouped.set(key, { taskLabel: label, tabIds: [id] })
+      }
+    }
+
+    const out: TaskStageSummary[] = []
+    for (const [key, info] of grouped.entries()) {
+      const tabObjs = info.tabIds
+        .map((id) => tabs.find((x) => x.id === id))
+        .filter((x): x is ChromeTabInfo => Boolean(x))
+      const derived = deriveTabGroupMeta(
+        tabObjs.length > 0 ? tabObjs : [{ title: state.activeTitle, url: state.activeUrl }],
+        mode,
+        info.taskLabel || undefined
+      )
+      const busy = info.tabIds.some((id) => (tabInFlightCount.get(id) || 0) > 0)
+      out.push({
+        id: key,
+        title: derived.title,
+        color: derived.color,
+        tabIds: [...info.tabIds],
+        busy,
+        statusText: taskStatusText.get(key) || (busy ? '执行中' : '待命中')
+      })
+    }
+    return out
+  }
+
+  function syncDerivedTaskState(): void {
+    state.busyTabIds = [...tabInFlightCount.entries()].filter(([, n]) => n > 0).map(([id]) => id)
+    state.activeTasks = buildActiveTaskSummaries()
+  }
+
+  function scheduleBgThumbCapture(tabId: string): void {
+    if (!tabId || tabId === state.activeTabId || !cdp.isTabAttached(tabId)) return
+    if (state.operatedTabIds.length < 2 || !hasActivePipViewer()) return
+    if (bgThumbTimers.has(tabId)) return
+    const timer = setTimeout(() => {
+      bgThumbTimers.delete(tabId)
+      if (tabId === state.activeTabId || !cdp.isTabAttached(tabId) || !hasActivePipViewer()) return
+      void cdp
+        .captureTabThumbnail(tabId, 40)
+        .then((frame) => {
+          if (frame) cacheAndBroadcastTabThumb(tabId, frame, true)
+        })
+        .catch(() => {})
+    }, 320)
+    bgThumbTimers.set(tabId, timer)
+  }
+
   function pushState(): void {
+    syncDerivedTaskState()
     const snap = {
       ...state,
       operatedTabIds: [...state.operatedTabIds],
+      busyTabIds: [...state.busyTabIds],
+      activeTasks: state.activeTasks.map((t) => ({ ...t, tabIds: [...t.tabIds] })),
       connectedProfiles: state.connectedProfiles.map((p) => ({ ...p }))
     }
     postPanel('stage.state', snap)
@@ -427,12 +517,29 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         lastThumbPushAt.delete(cachedId)
       }
     }
-    const payload = { tabs: cleaned, activeTabId: state.activeTabId, operatedTabIds: [...state.operatedTabIds] }
+    for (const id of [...tabTaskMeta.keys()]) {
+      if (!validIds.has(id)) tabTaskMeta.delete(id)
+    }
+    for (const [k, tid] of [...taskLastTab.entries()]) {
+      if (!validIds.has(tid)) taskLastTab.delete(k)
+    }
+    syncDerivedTaskState()
+    const payload = {
+      tabs: cleaned,
+      activeTabId: state.activeTabId,
+      operatedTabIds: [...state.operatedTabIds],
+      busyTabIds: [...state.busyTabIds],
+      activeTasks: state.activeTasks.map((t) => ({ ...t, tabIds: [...t.tabIds] }))
+    }
     postPanel('stage.tabs', payload)
     broadcastPip({ type: 'tabs', ...payload })
   }
 
-  async function applyMarkersToTabs(tabIds: string[], mode: 'active' | 'handoff' | 'clear'): Promise<void> {
+  async function applyMarkersToTabs(
+    tabIds: string[],
+    mode: 'active' | 'handoff' | 'clear',
+    explicitGroupMeta?: { title?: string; color?: string; groupKey?: string }
+  ): Promise<void> {
     const unique = [...new Set(tabIds.filter(Boolean))]
     if (unique.length === 0) return
 
@@ -449,7 +556,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const groupMeta =
         mode === 'clear'
           ? undefined
-          : deriveTabGroupMeta(
+          : explicitGroupMeta ||
+            deriveTabGroupMeta(
               operatedObjs.length > 0
                 ? operatedObjs
                 : [{ title: state.activeTitle, url: state.activeUrl }],
@@ -464,49 +572,48 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       if (!usedScripting) {
         if (mode !== 'clear') {
-          if (state.activeTabId && unique.includes(state.activeTabId) && cdp.isAttached) {
-            await cdp.setTabVisualMarker(mode).catch(() => {})
-          }
+          await Promise.allSettled(
+            unique.map((id) =>
+              cdp.isTabAttached(id) ? cdp.setTabVisualMarker(mode, id) : Promise.resolve()
+            )
+          )
         } else {
-          const stayActiveId = state.activeTabId && !unique.includes(state.activeTabId) ? state.activeTabId : null
-          const ordered = state.activeTabId && unique.includes(state.activeTabId)
-            ? [state.activeTabId, ...unique.filter((id) => id !== state.activeTabId)]
-            : unique
-          let switchedAway = false
-          for (const id of ordered) {
-            if (id === state.activeTabId && cdp.isAttached && !switchedAway) {
-              await cdp.setTabVisualMarker('clear').catch(() => {})
-            } else {
+          await Promise.allSettled(
+            unique.map((id) => {
+              if (cdp.isTabAttached(id)) return cdp.setTabVisualMarker('clear', id)
               const t = tabs.find((x) => x.id === id) || { id, title: '', url: '', type: 'page' }
-              await cdp.setTabVisualMarkerOnTab(t, 'clear').catch(() => {})
-              switchedAway = true
-            }
-          }
-          if (stayActiveId && switchedAway) {
-            const stayTab = tabs.find((x) => x.id === stayActiveId)
-            if (stayTab) {
-              await cdp.attachToTab(stayTab, state.streamPreset, { startStream: pipClients.size > 0 }).catch(() => {})
-            }
-          }
+              return cdp.setTabVisualMarkerOnTab(t, 'clear')
+            })
+          )
         }
       }
       return
     }
 
-    for (const id of unique) {
-      const t = tabs.find((x) => x.id === id)
-      if (t) {
-        await cdp.setTabVisualMarkerOnTab(t, mode).catch(() => {})
-      } else if (id === state.activeTabId && cdp.isAttached) {
-        await cdp.setTabVisualMarker(mode).catch(() => {})
-      }
-    }
+    await Promise.allSettled(
+      unique.map((id) => {
+        const t = tabs.find((x) => x.id === id)
+        if (t) return cdp.setTabVisualMarkerOnTab(t, mode)
+        if (cdp.isTabAttached(id)) return cdp.setTabVisualMarker(mode, id)
+        return Promise.resolve()
+      })
+    )
   }
 
   async function syncChromeTabMarkers(): Promise<void> {
     if (state.operatedTabIds.length === 0) return
     const mode: 'active' | 'handoff' = state.humanRequestReason || state.aiPaused ? 'handoff' : 'active'
-    await applyMarkersToTabs(state.operatedTabIds, mode)
+    const taskGroups = buildActiveTaskSummaries()
+    if (taskGroups.length === 0) return
+    await Promise.allSettled(
+      taskGroups.map((tg) =>
+        applyMarkersToTabs(tg.tabIds, mode, {
+          title: tg.title,
+          color: tg.color,
+          groupKey: tg.id
+        })
+      )
+    )
   }
 
   function flushOperatedThumbnails(): void {
@@ -520,9 +627,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
-  function markOperatedTab(tabId: string | null | undefined): void {
+  function markOperatedTab(tabId: string | null | undefined, prioritize = true): void {
     if (!tabId) return
-    const next = [tabId, ...state.operatedTabIds.filter((id) => id !== tabId)].slice(0, MAX_CACHED_TABS)
+    if (!prioritize && state.operatedTabIds.includes(tabId)) return
+    const next = prioritize
+      ? [tabId, ...state.operatedTabIds.filter((id) => id !== tabId)].slice(0, MAX_CACHED_TABS)
+      : [...state.operatedTabIds, tabId].slice(0, MAX_CACHED_TABS)
     state.operatedTabIds = next
   }
 
@@ -607,10 +717,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         cancelAutoClose()
         pipDismissedByUser = false
         sessionTask = null
+        for (const timer of bgThumbTimers.values()) clearTimeout(timer)
+        bgThumbTimers.clear()
         if (toClear.length > 0) {
           await applyMarkersToTabs(toClear, 'clear')
         }
         state.operatedTabIds = []
+        state.busyTabIds = []
+        state.activeTasks = []
         state.activeTabId = null
         state.activeUrl = ''
         state.activeTitle = ''
@@ -627,6 +741,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         lastFrame = null
         tabFrames.clear()
         lastThumbPushAt.clear()
+        tabTaskMeta.clear()
+        taskLastTab.clear()
+        taskStatusText.clear()
+        tabInFlightCount.clear()
+        tabDiagnostics.clear()
         cdp.detach()
         pipManager.close()
         state.pipOpen = false
@@ -634,7 +753,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         pushTabs(tabs)
         pushState()
         recordAction('system', '已关闭 AI 小窗', '操作完成，已释放调试连接并清除全部标签标记（真实 Chrome 标签页保留）')
-        return { ...state, operatedTabIds: [] }
+        return { ...state, operatedTabIds: [], busyTabIds: [], activeTasks: [] }
       })()
       releaseAllPromise = task
       try {
@@ -644,16 +763,34 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
+    const bgTimer = bgThumbTimers.get(tabId)
+    if (bgTimer) {
+      clearTimeout(bgTimer)
+      bgThumbTimers.delete(tabId)
+    }
     await applyMarkersToTabs([tabId], 'clear')
+    cdp.detachTab(tabId)
     state.operatedTabIds = state.operatedTabIds.filter((id) => id !== tabId)
     tabFrames.delete(tabId)
     lastThumbPushAt.delete(tabId)
+    tabInFlightCount.delete(tabId)
+    tabDiagnostics.delete(tabId)
+    const oldMeta = tabTaskMeta.get(tabId)
+    tabTaskMeta.delete(tabId)
+    if (oldMeta && taskLastTab.get(oldMeta.taskKey) === tabId) {
+      const sibling = state.operatedTabIds.find((id) => tabTaskMeta.get(id)?.taskKey === oldMeta.taskKey)
+      if (sibling) taskLastTab.set(oldMeta.taskKey, sibling)
+      else {
+        taskLastTab.delete(oldMeta.taskKey)
+        taskStatusText.delete(oldMeta.taskKey)
+      }
+    }
 
     if (state.operatedTabIds.length === 0) {
       return await releaseOperatedTab(undefined, true)
     }
     if (state.activeTabId === tabId) {
-      await attachTabById(state.operatedTabIds[0]).catch(() => {})
+      await attachTabById(state.operatedTabIds[0], { makeActive: true }).catch(() => {})
     } else {
       pushTabs(tabs)
       pushState()
@@ -703,7 +840,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           : state.recording
             ? `Chrome: 录制中 (${state.recordedCount})`
             : state.aiBusy
-              ? 'Chrome: AI 操作中'
+              ? state.busyTabIds.length >= 2
+                ? `Chrome: 并行 ${state.busyTabIds.length} 任务`
+                : 'Chrome: AI 操作中'
               : state.connected
                 ? `${chromeLabel}${refreshMark}: ${state.activeTitle ? state.activeTitle.slice(0, 12) : '已连'}`
                 : 'Chrome: 未连接'
@@ -769,9 +908,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     y: number,
     kind: AiCursorPayload['kind'],
     label: string,
-    box?: { x: number; y: number; width: number; height: number }
+    box?: { x: number; y: number; width: number; height: number },
+    tabId?: string | null
   ): void {
-    const vp = cdp.viewport
+    // Only display the floating AI cursor overlay on the currently viewed tab in PiP!
+    if (tabId && state.activeTabId && tabId !== state.activeTabId) return
+    const vp = cdp.getViewport(tabId || state.activeTabId)
     const payload: AiCursorPayload = {
       x,
       y,
@@ -786,21 +928,38 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     broadcastPip({ type: 'aiCursor', cursor: payload })
   }
 
-  async function syncOverlayIfEnabled(): Promise<SnapshotElement[]> {
-    if (!cdp.isAttached) return []
+  async function syncOverlayIfEnabled(tabId?: string | null): Promise<SnapshotElement[]> {
+    const targetId = tabId || state.activeTabId
+    if (!targetId || !cdp.isTabAttached(targetId)) return []
     try {
-      const snap = await cdp.getPageSnapshot(45)
-      overlayElements = snap.elements
-      if (state.overlayEnabled) {
-        postPanel('stage.overlay', {
-          elements: overlayElements,
-          viewportWidth: snap.viewport.width,
-          viewportHeight: snap.viewport.height
-        })
+      const snap = await cdp.getPageSnapshot(45, targetId)
+      if (targetId === state.activeTabId) {
+        overlayElements = snap.elements
+        if (state.overlayEnabled) {
+          postPanel('stage.overlay', {
+            elements: overlayElements,
+            viewportWidth: snap.viewport.width,
+            viewportHeight: snap.viewport.height
+          })
+        }
       }
-      return overlayElements
+      return snap.elements
     } catch {
       return overlayElements
+    }
+  }
+
+  function recordTabDiagnostic(tabId: string | undefined, kind: 'console' | 'network', entry: ConsoleLogEntry | NetworkErrorEntry): void {
+    if (!tabId) return
+    let bucket = tabDiagnostics.get(tabId)
+    if (!bucket) {
+      bucket = { consoleLogs: [], networkErrors: [] }
+      tabDiagnostics.set(tabId, bucket)
+    }
+    if (kind === 'console') {
+      bucket.consoleLogs = [entry as ConsoleLogEntry, ...bucket.consoleLogs].slice(0, MAX_LOG_ITEMS)
+    } else {
+      bucket.networkErrors = [entry as NetworkErrorEntry, ...bucket.networkErrors].slice(0, MAX_LOG_ITEMS)
     }
   }
 
@@ -808,64 +967,93 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     onFrame: (frame) => {
       const tid = frame.tabId || state.activeTabId || undefined
       const tagged: FramePayload = tid ? { ...frame, tabId: tid } : frame
-      lastFrame = tagged
-      state.viewportWidth = frame.width
-      state.viewportHeight = frame.height
-      state.fps = frame.fps
-      state.streaming = true
-      postPanel('stage.frame', tagged)
-      broadcastPipFrame(tagged)
+      if (!tid || tid === state.activeTabId) {
+        lastFrame = tagged
+        state.viewportWidth = frame.width
+        state.viewportHeight = frame.height
+        state.fps = frame.fps
+        state.streaming = true
+        postPanel('stage.frame', tagged)
+        broadcastPipFrame(tagged)
+      }
       if (tid) {
         cacheAndBroadcastTabThumb(tid, tagged)
       }
     },
-    onConsole: (entry) => {
+    onConsole: (entry, tabId) => {
       consoleLogs = [entry, ...consoleLogs].slice(0, MAX_LOG_ITEMS)
+      recordTabDiagnostic(tabId || state.activeTabId || undefined, 'console', entry)
       if (entry.level === 'error') {
         state.consoleErrorCount += 1
         pushState()
       }
       postPanel('stage.console', entry)
     },
-    onNetworkError: (entry) => {
+    onNetworkError: (entry, tabId) => {
       networkErrors = [entry, ...networkErrors].slice(0, MAX_LOG_ITEMS)
+      recordTabDiagnostic(tabId || state.activeTabId || undefined, 'network', entry)
       state.networkErrorCount += 1
       pushState()
       postPanel('stage.network', entry)
     },
-    onNavigation: (url, title) => {
-      state.activeUrl = url
-      if (title) state.activeTitle = stripOrcaTitlePrefix(title)
-      pushState()
+    onNavigation: (url, title, tabId) => {
+      const tid = tabId || state.activeTabId
+      if (tid) {
+        const idx = tabs.findIndex((t) => t.id === tid)
+        if (idx >= 0) {
+          tabs[idx] = {
+            ...tabs[idx],
+            url,
+            ...(title ? { title: stripOrcaTitlePrefix(title) } : {})
+          }
+        }
+      }
+      if (!tid || tid === state.activeTabId) {
+        state.activeUrl = url
+        if (title) state.activeTitle = stripOrcaTitlePrefix(title)
+        pushState()
+        if (state.overlayEnabled) {
+          setTimeout(() => void syncOverlayIfEnabled(tid), 600)
+        }
+      }
       void refreshTabs()
       if (state.operatedTabIds.length > 0) {
         setTimeout(() => void syncChromeTabMarkers(), 350)
       }
-      if (state.overlayEnabled) {
-        setTimeout(() => void syncOverlayIfEnabled(), 600)
-      }
     },
-    onPageLoaded: () => {
+    onPageLoaded: (tabId) => {
       if (state.operatedTabIds.length > 0) {
         void syncChromeTabMarkers()
       }
+      if (tabId && tabId !== state.activeTabId) {
+        scheduleBgThumbCapture(tabId)
+      }
       void refreshTabs()
     },
-    onDisconnected: () => {
-      const closedId = state.activeTabId
-      state.streaming = false
-      state.fps = 0
-      state.activeTabId = null
+    onDisconnected: (_reason, disconnectedTabId) => {
+      const closedId = disconnectedTabId || state.activeTabId
       if (closedId) {
         markedTabIds.delete(closedId)
         state.operatedTabIds = state.operatedTabIds.filter((id) => id !== closedId)
         tabFrames.delete(closedId)
+        tabInFlightCount.delete(closedId)
+        tabDiagnostics.delete(closedId)
+        tabTaskMeta.delete(closedId)
+      }
+      if (!closedId || closedId === state.activeTabId) {
+        state.streaming = false
+        state.fps = 0
+        state.activeTabId = null
       }
       void refreshTabs().then(async (list) => {
         const validSet = new Set(list.map((t) => t.id))
         const remaining = state.operatedTabIds.filter((id) => validSet.has(id))
         if (remaining.length > 0 && cdp.isConnected) {
-          await attachTabById(remaining[0]).catch(() => {})
+          if (!state.activeTabId) {
+            await attachTabById(remaining[0], { makeActive: true }).catch(() => {})
+          } else {
+            pushState()
+          }
         } else if (list.length === 0 && !cdp.isUsingExtension) {
           await releaseOperatedTab(undefined, true)
           state.connected = false
@@ -1025,9 +1213,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       state.streaming = false
       state.fps = 0
       state.operatedTabIds = []
+      state.busyTabIds = []
+      state.activeTasks = []
       markedTabIds.clear()
       tabFrames.clear()
       lastThumbPushAt.clear()
+      tabTaskMeta.clear()
+      taskLastTab.clear()
+      taskStatusText.clear()
+      tabInFlightCount.clear()
+      tabDiagnostics.clear()
     } else {
       extBridge.selectClient(target.connId)
     }
@@ -1166,19 +1361,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         .then(() => attachTabById(tabId))
         .catch(() => {})
     },
-    onCdpEvent: (_tabId, method, params) => {
+    onCdpEvent: (tabId, method, params) => {
       if (!cdp.isUsingExtension) return
-      cdp.handleExternalCdpEvent(method, params)
+      cdp.handleExternalCdpEvent(tabId, method, params)
     },
     onTabDetached: (detachedTabId, reason) => {
       if (!cdp.isUsingExtension) return
-      // Ignore stale/delayed detach events from a previously active tab after switching.
-      if (detachedTabId && state.activeTabId && detachedTabId !== state.activeTabId) {
+      if (detachedTabId && !state.operatedTabIds.includes(detachedTabId) && detachedTabId !== state.activeTabId) {
         return
       }
       const targetId = detachedTabId || state.activeTabId
-      cdp.handleExternalDetach()
-      recordAction('system', '扩展标签页分离', reason)
+      cdp.handleExternalDetach(targetId || undefined)
+      recordAction('system', '扩展标签页分离', `${targetId || ''} ${reason}`.trim())
       if (targetId) {
         void releaseOperatedTab(targetId, false)
       } else {
@@ -1209,7 +1403,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
-  async function attachTabById(tabId: string): Promise<void> {
+  async function attachTabById(
+    tabId: string,
+    options?: { makeActive?: boolean; activateInChrome?: boolean }
+  ): Promise<ChromeTabInfo> {
     let list = tabs
     let target = list.find((t) => t.id === tabId)
     if (!target) {
@@ -1219,37 +1416,51 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!target) throw new Error('Chrome 当前没有可附加的网页标签页')
 
     const prevCount = state.operatedTabIds.length
-    // Update activeTabId BEFORE attaching so early incoming frames never get tagged with old tabId!
-    state.activeTabId = target.id
-    state.activeUrl = target.url
-    state.activeTitle = stripOrcaTitlePrefix(target.title)
-    markOperatedTab(target.id)
+    const makeActive = options?.makeActive !== false || !state.activeTabId
+    markOperatedTab(target.id, makeActive)
 
-    const cached = tabFrames.get(target.id)
-    if (cached) {
-      lastFrame = cached
-      postPanel('stage.frame', cached)
-      broadcastPipFrame(cached)
-    } else {
-      lastFrame = null
+    if (makeActive) {
+      // Update activeTabId BEFORE attaching so early incoming frames never get tagged with old tabId!
+      state.activeTabId = target.id
+      state.activeUrl = target.url
+      state.activeTitle = stripOrcaTitlePrefix(target.title)
+
+      const cached = tabFrames.get(target.id)
+      if (cached) {
+        lastFrame = cached
+        postPanel('stage.frame', cached)
+        broadcastPipFrame(cached)
+      } else {
+        lastFrame = null
+      }
     }
 
-    const wantStream = pipClients.size > 0 || pipManager.isOpeningOrOpen
-    await cdp.attachToTab(target, state.streamPreset, { startStream: wantStream })
-    state.streaming = cdp.isStreaming
-    state.viewportWidth = cdp.viewport.width
-    state.viewportHeight = cdp.viewport.height
+    const wantStream = makeActive && (hasActivePipViewer() || pipManager.isOpeningOrOpen)
+    await cdp.attachToTab(target, state.streamPreset, {
+      startStream: wantStream,
+      makeActive,
+      activateInChrome: options?.activateInChrome === true
+    })
+    if (makeActive) {
+      state.streaming = cdp.isStreaming
+      state.viewportWidth = cdp.getViewport(target.id).width
+      state.viewportHeight = cdp.getViewport(target.id).height
+    }
     state.lastError = null
     pushTabs(list)
     pushState()
-    // If we just transitioned into multi-tab mode (>= 2), immediately backfill Tab 1's cached thumbnail!
+    // If we just transitioned into multi-tab mode (>= 2), immediately backfill cached thumbnails & capture background thumb!
     if (state.operatedTabIds.length >= 2 && (prevCount < 2 || state.operatedTabIds.length !== prevCount)) {
       flushOperatedThumbnails()
     }
-    await syncChromeTabMarkers().catch(() => {})
-    if (state.overlayEnabled) {
-      void syncOverlayIfEnabled()
+    if (!makeActive) {
+      scheduleBgThumbCapture(target.id)
     }
+    await syncChromeTabMarkers().catch(() => {})
+    if (makeActive && state.overlayEnabled) {
+      void syncOverlayIfEnabled(target.id)
+    }
+    return target
   }
 
   interface ConnectChromeOptions {
@@ -1557,7 +1768,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return res
   }
 
-  async function ensureAttachedForAi(targetTabId?: string, requestedProfile?: string): Promise<void> {
+  async function ensureAttachedForAi(
+    targetTabId?: string,
+    requestedProfile?: string,
+    options?: { taskKey?: string; taskLabel?: string; makeActive?: boolean }
+  ): Promise<string> {
     if (requestedProfile) {
       const res = await connectChrome(undefined, {
         profile: requestedProfile,
@@ -1576,30 +1791,79 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       await connectChrome(undefined, { preservePin: true })
     }
 
-    if (targetTabId && targetTabId !== state.activeTabId) {
-      await attachTabById(targetTabId)
-    } else if (!cdp.isAttached || !state.activeTabId) {
+    let resolvedId = targetTabId
+    if (!resolvedId && options?.taskKey) {
+      const candidate = taskLastTab.get(options.taskKey)
+      if (candidate && (state.operatedTabIds.includes(candidate) || tabs.some((t) => t.id === candidate))) {
+        resolvedId = candidate
+      }
+    }
+    if (!resolvedId && state.activeTabId && cdp.isTabAttached(state.activeTabId)) {
+      const activeOwner = tabTaskMeta.get(state.activeTabId)?.taskKey
+      // Never hijack another parallel task's tab when a distinct task starts without an explicit tabId!
+      if (!options?.taskKey || !activeOwner || activeOwner === options.taskKey) {
+        resolvedId = state.activeTabId
+      }
+    }
+
+    if (resolvedId) {
+      if (options?.taskKey || options?.taskLabel) {
+        bindTabToTask(resolvedId, options.taskKey, options.taskLabel)
+      }
+      const alreadyAttached = cdp.isTabAttached(resolvedId)
+      const wantActive = options?.makeActive ?? !state.activeTabId
+      if (!alreadyAttached || (wantActive && state.activeTabId !== resolvedId)) {
+        const attached = await attachTabById(resolvedId, { makeActive: wantActive })
+        resolvedId = attached.id
+        if (options?.taskKey || options?.taskLabel) {
+          bindTabToTask(resolvedId, options.taskKey, options.taskLabel)
+        }
+      } else {
+        markOperatedTab(resolvedId, false)
+        if (options?.taskKey || options?.taskLabel) {
+          void syncChromeTabMarkers().catch(() => {})
+        }
+      }
+    } else if (options?.taskKey && state.operatedTabIds.length > 0) {
+      // Auto-isolate: a new distinct task arrived while another task already owns active tabs -> spawn a dedicated tab!
+      const created = await cdp.createTab('about:blank', { active: false })
+      if (!tabs.some((t) => t.id === created.id)) tabs = [created, ...tabs]
+      bindTabToTask(created.id, options.taskKey, options.taskLabel)
+      const attached = await attachTabById(created.id, { makeActive: false })
+      resolvedId = attached.id
+    } else {
       const list = await refreshTabs()
       if (list.length === 0) {
         const created = await cdp.createTab('about:blank')
-        await attachTabById(created.id)
+        if (!tabs.some((t) => t.id === created.id)) tabs = [created, ...tabs]
+        if (options?.taskKey || options?.taskLabel) {
+          bindTabToTask(created.id, options.taskKey, options.taskLabel)
+        }
+        const attached = await attachTabById(created.id, { makeActive: true })
+        resolvedId = attached.id
       } else {
         const preferredTab = list.find((t) => t.active) || list[0]
-        await attachTabById(preferredTab.id)
+        if (options?.taskKey || options?.taskLabel) {
+          bindTabToTask(preferredTab.id, options.taskKey, options.taskLabel)
+        }
+        const attached = await attachTabById(preferredTab.id, { makeActive: true })
+        resolvedId = attached.id
       }
-    } else {
-      markOperatedTab(state.activeTabId)
     }
+
     if (!isTestEnv && pipManager.supported && !pipManager.isOpeningOrOpen && !pipDismissedByUser) {
       void togglePipWindow(true, false).catch(() => {})
     }
+    return resolvedId
   }
 
-  async function runAiAction<T>(
+  async function runAiActionForTab<T>(
+    queueKey: string,
     actionName: string,
     detail: string,
     mutating: boolean,
-    fn: () => Promise<T>
+    fn: () => Promise<T>,
+    meta?: { tabId?: string; taskKey?: string }
   ): Promise<T> {
     if (mutating && state.aiPaused) {
       recordAction('ai', `${actionName}（已拦截）`, '当前处于人工接管模式，等待用户恢复 AI', false)
@@ -1618,15 +1882,32 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       cancelAutoClose()
       aiInFlightCount += 1
+      const trackedTabId = meta?.tabId
+      if (trackedTabId) {
+        tabInFlightCount.set(trackedTabId, (tabInFlightCount.get(trackedTabId) || 0) + 1)
+      }
+      const owningTaskKey = meta?.taskKey || (trackedTabId ? tabTaskMeta.get(trackedTabId)?.taskKey : undefined)
+      const shortStatus = `${actionName}: ${detail.slice(0, 32)}`
+      if (owningTaskKey) {
+        taskStatusText.set(owningTaskKey, shortStatus)
+      }
       const start = Date.now()
       state.aiBusy = true
-      state.aiStatusText = `${actionName}: ${detail.slice(0, 32)}`
+      syncDerivedTaskState()
+      const parallelBusy = Math.max(state.busyTabIds.length, aiInFlightCount)
+      state.aiStatusText =
+        parallelBusy >= 2 ? `并行 ${parallelBusy} 个任务 · ${shortStatus}` : shortStatus
       pushState()
       try {
         const result = await fn()
         recordAction('ai', actionName, detail, true, Date.now() - start)
-        if (mutating && state.overlayEnabled) {
-          setTimeout(() => void syncOverlayIfEnabled(), 350)
+        if (mutating) {
+          if (state.overlayEnabled && (!trackedTabId || trackedTabId === state.activeTabId)) {
+            setTimeout(() => void syncOverlayIfEnabled(trackedTabId), 350)
+          }
+          if (trackedTabId && trackedTabId !== state.activeTabId) {
+            scheduleBgThumbCapture(trackedTabId)
+          }
         }
         return result
       } catch (err) {
@@ -1635,6 +1916,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         throw err
       } finally {
         aiInFlightCount = Math.max(0, aiInFlightCount - 1)
+        if (trackedTabId) {
+          const left = Math.max(0, (tabInFlightCount.get(trackedTabId) || 1) - 1)
+          if (left === 0) tabInFlightCount.delete(trackedTabId)
+          else tabInFlightCount.set(trackedTabId, left)
+        }
+        if (owningTaskKey) {
+          const stillBusyForTask = state.operatedTabIds.some(
+            (id) => tabTaskMeta.get(id)?.taskKey === owningTaskKey && (tabInFlightCount.get(id) || 0) > 0
+          )
+          if (!stillBusyForTask) taskStatusText.set(owningTaskKey, '待命中')
+        }
         if (aiInFlightCount === 0) {
           state.aiBusy = false
           state.aiStatusText = state.humanRequestReason
@@ -1646,15 +1938,27 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           if (!state.aiPaused && !state.humanRequestReason && !state.pipPinned && state.operatedTabIds.length > 0) {
             scheduleAutoClose(IDLE_GRACE_MS, 6)
           }
+        } else {
+          syncDerivedTaskState()
+          const remainingParallel = Math.max(state.busyTabIds.length, aiInFlightCount)
+          state.aiStatusText = remainingParallel >= 2 ? `并行 ${remainingParallel} 个任务执行中` : 'AI 操作中'
+          pushState()
         }
       }
     }
 
-    const queued = aiQueue.then(execute, execute)
-    aiQueue = queued.then(
-      () => undefined,
-      () => undefined
+    // Per-tab / per-task queue: different tabs execute in TRUE PARALLEL, while commands on the same tab serialize safely!
+    const prev = tabQueues.get(queueKey) || Promise.resolve()
+    const queued = prev.then(execute, execute)
+    const cleanup = queued.then(
+      () => {
+        if (tabQueues.get(queueKey) === cleanup) tabQueues.delete(queueKey)
+      },
+      () => {
+        if (tabQueues.get(queueKey) === cleanup) tabQueues.delete(queueKey)
+      }
     )
+    tabQueues.set(queueKey, cleanup)
     return await queued
   }
 
@@ -1716,14 +2020,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     if (targetId !== state.activeTabId) {
-      await attachTabById(targetId).catch(() => {})
+      await attachTabById(targetId, { makeActive: true }).catch(() => {})
     }
 
     if (state.cdpSource === 'extension' && extBridge.connected) {
       await extBridge.focusTab(targetId).catch(() => {})
       await bringChromeWindowToFront(null)
     } else {
-      await cdp.send('Page.bringToFront').catch(() => {})
+      await cdp.sendForTab(targetId, 'Page.bringToFront').catch(() => {})
       if (state.cdpPort) {
         await fetch(`http://127.0.0.1:${state.cdpPort}/json/activate/${encodeURIComponent(targetId)}`).catch(() => {})
       }
@@ -1736,17 +2040,44 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   async function handleMcpTool(name: string, args: Record<string, unknown>): Promise<unknown> {
-    const optTabId = typeof args.tabId === 'string' && args.tabId ? args.tabId : undefined
+    const optTabId = typeof args.tabId === 'string' && args.tabId.trim() ? args.tabId.trim() : undefined
     const optProfile = typeof args.profile === 'string' && args.profile.trim() ? args.profile.trim() : undefined
-    if (typeof args.task === 'string' && args.task.trim()) {
-      sessionTask = args.task.trim().slice(0, 24)
+    const optTaskLabel = typeof args.task === 'string' && args.task.trim() ? args.task.trim().slice(0, 24) : undefined
+    const optSessionId = typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim().slice(0, 32) : undefined
+    const taskKey = optSessionId || optTaskLabel
+    if (optTaskLabel && !optTabId && state.operatedTabIds.length <= 1) {
+      sessionTask = optTaskLabel
     }
+
+    // Resolve target tabId for concurrency routing: explicit tabId > task's own tab > activeTabId (only if not owned by another task!)
+    const activeOwner = state.activeTabId ? tabTaskMeta.get(state.activeTabId)?.taskKey : undefined
+    const canReuseActive = !taskKey || !activeOwner || activeOwner === taskKey
+    const routedTabId =
+      optTabId ||
+      (taskKey ? taskLastTab.get(taskKey) : undefined) ||
+      (canReuseActive ? state.activeTabId || undefined : undefined)
+    const queueKeyForTab = routedTabId
+      ? `tab:${routedTabId}`
+      : taskKey
+        ? `task:${taskKey}`
+        : '__global__'
 
     switch (name) {
       case 'chrome_status': {
+        syncDerivedTaskState()
         const localSnap = await readLocalChromeProfilesAsync({ extensionPath })
         return {
-          state: { ...state, connectedProfiles: [...state.connectedProfiles] },
+          state: {
+            ...state,
+            operatedTabIds: [...state.operatedTabIds],
+            busyTabIds: [...state.busyTabIds],
+            activeTasks: state.activeTasks.map((t) => ({ ...t, tabIds: [...t.tabIds] })),
+            connectedProfiles: [...state.connectedProfiles]
+          },
+          parallelSupported: state.cdpSource !== 'extension' || extBridge.supportsMultiTab,
+          attachedTabIds: cdp.attachedTabIds,
+          activeTasks: state.activeTasks.map((t) => ({ ...t, tabIds: [...t.tabIds] })),
+          busyTabIds: [...state.busyTabIds],
           tabCount: tabs.length,
           expectedExtVersion,
           activeProfile: buildActiveProfileSummary(),
@@ -1825,136 +2156,244 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         } else if (state.cdpSource === 'extension' && state.operatedTabIds.length === 0) {
           await connectChrome(undefined, { preservePin: true })
         }
+        const list = await refreshTabs()
+        syncDerivedTaskState()
+        const taskByTab = new Map<string, TaskStageSummary>()
+        for (const tg of state.activeTasks) {
+          for (const tid of tg.tabIds) taskByTab.set(tid, tg)
+        }
         return {
           activeProfile: buildActiveProfileSummary(),
           activeTabId: state.activeTabId,
           operatedTabIds: [...state.operatedTabIds],
-          tabs: await refreshTabs()
+          busyTabIds: [...state.busyTabIds],
+          activeTasks: state.activeTasks.map((t) => ({ ...t, tabIds: [...t.tabIds] })),
+          tabs: list.map((t) => {
+            const tg = taskByTab.get(t.id)
+            return tg
+              ? {
+                  ...t,
+                  taskId: tg.id,
+                  taskTitle: tg.title,
+                  taskColor: tg.color,
+                  busy: (tabInFlightCount.get(t.id) || 0) > 0
+                }
+              : t
+          })
         }
       }
 
       case 'chrome_switch_tab': {
         const tabId = String(args.tabId || '')
-        return await runAiAction('切换标签页', tabId, true, async () => {
-          await ensureAttachedForAi()
-          await attachTabById(tabId)
-          return {
-            activeProfile: buildActiveProfileSummary(),
-            activeTabId: state.activeTabId,
-            url: state.activeUrl,
-            title: state.activeTitle
-          }
-        })
+        return await runAiActionForTab(
+          `tab:${tabId || 'switch'}`,
+          '切换标签页',
+          tabId,
+          true,
+          async () => {
+            if (!cdp.isConnected) {
+              await ensureAttachedForAi(tabId, optProfile, { taskKey, taskLabel: optTaskLabel, makeActive: true })
+            } else {
+              if (taskKey || optTaskLabel) bindTabToTask(tabId, taskKey, optTaskLabel)
+              await attachTabById(tabId, { makeActive: true })
+            }
+            return {
+              activeProfile: buildActiveProfileSummary(),
+              tabId: state.activeTabId,
+              activeTabId: state.activeTabId,
+              url: state.activeUrl,
+              title: state.activeTitle
+            }
+          },
+          { tabId, taskKey }
+        )
       }
 
       case 'chrome_new_tab': {
         const url = typeof args.url === 'string' ? args.url : 'about:blank'
-        return await runAiAction('新建标签页', url, true, async () => {
-          if (optProfile) {
-            const conn = await connectChrome(undefined, { profile: optProfile, launchIfMissing: true })
-            if (!conn.state.connected) {
-              throw new Error(conn.state.lastError || `无法连接到 Chrome 资料「${optProfile}」`)
+        const newTabQueueKey = taskKey ? `newtab:${taskKey}` : `newtab:${makeId('t')}`
+        return await runAiActionForTab(
+          newTabQueueKey,
+          '新建标签页',
+          optTaskLabel ? `${optTaskLabel} · ${url}` : url,
+          true,
+          async () => {
+            if (optProfile) {
+              const conn = await connectChrome(undefined, { profile: optProfile, launchIfMissing: true })
+              if (!conn.state.connected) {
+                throw new Error(conn.state.lastError || `无法连接到 Chrome 资料「${optProfile}」`)
+              }
+            } else if (!cdp.isConnected) {
+              const conn = await connectChrome(undefined, { launchIfMissing: true, preservePin: true })
+              if (!conn.state.connected) {
+                throw new Error(conn.state.lastError || '尚未连接 Chrome')
+              }
+            } else if (state.cdpSource === 'extension' && state.operatedTabIds.length === 0) {
+              await connectChrome(undefined, { preservePin: true })
             }
-          } else if (!cdp.isConnected) {
-            const conn = await connectChrome(undefined, { launchIfMissing: true, preservePin: true })
-            if (!conn.state.connected) {
-              throw new Error(conn.state.lastError || '尚未连接 Chrome')
+            // Parallel-friendly focus: first operated tab takes PiP focus; concurrent new tabs attach quietly unless background=false!
+            const explicitBg = typeof args.background === 'boolean' ? args.background : undefined
+            const makeActive = explicitBg !== undefined ? !explicitBg : state.operatedTabIds.length === 0
+            const tab = await cdp.createTab(url, { active: makeActive })
+            if (!tabs.some((t) => t.id === tab.id)) {
+              tabs = [tab, ...tabs]
             }
-          } else if (state.cdpSource === 'extension' && state.operatedTabIds.length === 0) {
-            await connectChrome(undefined, { preservePin: true })
-          }
-          const tab = await cdp.createTab(url)
-          if (!tabs.some((t) => t.id === tab.id)) {
-            tabs = [tab, ...tabs]
-          }
-          await attachTabById(tab.id)
-          if (!isTestEnv && pipManager.supported && !pipManager.isOpeningOrOpen && !pipDismissedByUser) {
-            void togglePipWindow(true, false).catch(() => {})
-          }
-          return {
-            activeProfile: buildActiveProfileSummary(),
-            tab,
-            activeTabId: state.activeTabId
-          }
-        })
+            const resolvedTaskKey = taskKey || `tab:${tab.id}`
+            bindTabToTask(tab.id, resolvedTaskKey, optTaskLabel)
+            await attachTabById(tab.id, { makeActive })
+            if (!isTestEnv && pipManager.supported && !pipManager.isOpeningOrOpen && !pipDismissedByUser) {
+              void togglePipWindow(true, false).catch(() => {})
+            }
+            syncDerivedTaskState()
+            const ownTask = state.activeTasks.find((t) => t.tabIds.includes(tab.id))
+            return {
+              activeProfile: buildActiveProfileSummary(),
+              tab,
+              tabId: tab.id,
+              taskId: ownTask?.id || resolvedTaskKey,
+              taskTitle: ownTask?.title || optTaskLabel || tab.title,
+              activeTabId: state.activeTabId,
+              parallelTabCount: state.operatedTabIds.length
+            }
+          },
+          { taskKey }
+        )
       }
 
       case 'chrome_close_tab': {
-        const targetId = optTabId || state.activeTabId
+        const targetId = routedTabId
         if (!targetId) return { ok: true, closed: false, remainingOperatedTabs: state.operatedTabIds.length }
-        return await runAiAction('关闭标签页', targetId, true, async () => {
-          await applyMarkersToTabs([targetId], 'clear')
-          await cdp.closeTab(targetId)
-          state.operatedTabIds = state.operatedTabIds.filter((id) => id !== targetId)
-          tabFrames.delete(targetId)
-          lastThumbPushAt.delete(targetId)
-          await refreshTabs()
-          if (state.operatedTabIds.length === 0) {
-            await releaseOperatedTab(undefined, true)
-          } else if (state.activeTabId === targetId) {
-            await attachTabById(state.operatedTabIds[0]).catch(() => {})
-          }
-          return { ok: true, closed: true, tabId: targetId, remainingOperatedTabs: state.operatedTabIds.length }
-        })
+        return await runAiActionForTab(
+          `tab:${targetId}`,
+          '关闭标签页',
+          targetId,
+          true,
+          async () => {
+            await applyMarkersToTabs([targetId], 'clear')
+            await cdp.closeTab(targetId)
+            state.operatedTabIds = state.operatedTabIds.filter((id) => id !== targetId)
+            tabFrames.delete(targetId)
+            lastThumbPushAt.delete(targetId)
+            tabInFlightCount.delete(targetId)
+            tabDiagnostics.delete(targetId)
+            const oldMeta = tabTaskMeta.get(targetId)
+            tabTaskMeta.delete(targetId)
+            if (oldMeta && taskLastTab.get(oldMeta.taskKey) === targetId) {
+              const sibling = state.operatedTabIds.find((id) => tabTaskMeta.get(id)?.taskKey === oldMeta.taskKey)
+              if (sibling) taskLastTab.set(oldMeta.taskKey, sibling)
+              else taskLastTab.delete(oldMeta.taskKey)
+            }
+            await refreshTabs()
+            if (state.operatedTabIds.length === 0) {
+              await releaseOperatedTab(undefined, true)
+            } else if (state.activeTabId === targetId) {
+              await attachTabById(state.operatedTabIds[0], { makeActive: true }).catch(() => {})
+            } else {
+              pushState()
+            }
+            return { ok: true, closed: true, tabId: targetId, remainingOperatedTabs: state.operatedTabIds.length }
+          },
+          { tabId: targetId, taskKey }
+        )
       }
 
       case 'chrome_navigate': {
         const navAction = String(args.action || 'goto')
         const url = typeof args.url === 'string' ? args.url : ''
-        return await runAiAction('导航', url || navAction, true, async () => {
-          await ensureAttachedForAi(optTabId, optProfile)
-          emitAiCursor(state.viewportWidth / 2, 24, 'navigate', url || navAction)
-          const settled = cdp.waitForNavigationSettle(1400)
-          if (navAction === 'back' || navAction === 'forward') {
-            await cdp.history(navAction)
-          } else if (navAction === 'reload') {
-            await cdp.reload()
-          } else {
-            await cdp.navigate(url)
-          }
-          await settled
-          await refreshTabs()
-          return {
-            ok: true,
-            activeProfile: buildActiveProfileSummary(),
-            url: state.activeUrl,
-            title: state.activeTitle
-          }
-        })
+        return await runAiActionForTab(
+          queueKeyForTab,
+          '导航',
+          url || navAction,
+          true,
+          async () => {
+            const tid = await ensureAttachedForAi(routedTabId, optProfile, {
+              taskKey,
+              taskLabel: optTaskLabel,
+              makeActive: !state.activeTabId
+            })
+            const vp = cdp.getViewport(tid)
+            emitAiCursor(vp.width / 2, 24, 'navigate', url || navAction, undefined, tid)
+            const settled = cdp.waitForNavigationSettle(1400, tid)
+            if (navAction === 'back' || navAction === 'forward') {
+              await cdp.history(navAction, tid)
+            } else if (navAction === 'reload') {
+              await cdp.reload(tid)
+            } else {
+              await cdp.navigate(url, tid)
+            }
+            await settled
+            await refreshTabs()
+            const tabObj = tabs.find((t) => t.id === tid)
+            return {
+              ok: true,
+              tabId: tid,
+              activeProfile: buildActiveProfileSummary(),
+              url: tabObj?.url || state.activeUrl,
+              title: tabObj?.title || state.activeTitle
+            }
+          },
+          { tabId: routedTabId, taskKey }
+        )
       }
 
       case 'chrome_snapshot': {
         const maxElements = typeof args.maxElements === 'number' ? args.maxElements : 80
-        return await runAiAction('读取页面快照', `最多 ${maxElements} 元素`, false, async () => {
-          await ensureAttachedForAi(optTabId)
-          const snap = await cdp.getPageSnapshot(maxElements)
-          overlayElements = snap.elements
-          if (state.overlayEnabled) {
-            postPanel('stage.overlay', {
-              elements: overlayElements,
-              viewportWidth: snap.viewport.width,
-              viewportHeight: snap.viewport.height
+        return await runAiActionForTab(
+          queueKeyForTab,
+          '读取页面快照',
+          `最多 ${maxElements} 元素`,
+          false,
+          async () => {
+            const tid = await ensureAttachedForAi(routedTabId, undefined, {
+              taskKey,
+              taskLabel: optTaskLabel,
+              makeActive: !state.activeTabId
             })
-          }
-          return snap
-        })
+            const snap = await cdp.getPageSnapshot(maxElements, tid)
+            if (tid === state.activeTabId) {
+              overlayElements = snap.elements
+              if (state.overlayEnabled) {
+                postPanel('stage.overlay', {
+                  elements: overlayElements,
+                  viewportWidth: snap.viewport.width,
+                  viewportHeight: snap.viewport.height
+                })
+              }
+            }
+            return { ...snap, tabId: tid }
+          },
+          { tabId: routedTabId, taskKey }
+        )
       }
 
       case 'chrome_screenshot': {
-        return await runAiAction('页面截屏', state.activeTitle || state.activeUrl, false, async () => {
-          await ensureAttachedForAi(optTabId)
-          const base64 = await cdp.captureScreenshotPng()
-          const rich: McpRichContentResult = {
-            __mcpContent: [
-              { type: 'image', data: base64, mimeType: 'image/png' },
-              {
-                type: 'text',
-                text: `已截取当前 Chrome 页面 (${state.viewportWidth}×${state.viewportHeight}): ${state.activeTitle} — ${state.activeUrl}`
-              }
-            ]
-          }
-          return rich
-        })
+        return await runAiActionForTab(
+          queueKeyForTab,
+          '页面截屏',
+          routedTabId || state.activeTitle || state.activeUrl,
+          false,
+          async () => {
+            const tid = await ensureAttachedForAi(routedTabId, undefined, {
+              taskKey,
+              taskLabel: optTaskLabel,
+              makeActive: !state.activeTabId
+            })
+            const base64 = await cdp.captureScreenshotPng(tid)
+            const tabObj = tabs.find((t) => t.id === tid)
+            const vp = cdp.getViewport(tid)
+            const rich: McpRichContentResult = {
+              __mcpContent: [
+                { type: 'image', data: base64, mimeType: 'image/png' },
+                {
+                  type: 'text',
+                  text: `已截取 Chrome 页面 [tabId=${tid}] (${vp.width}×${vp.height}): ${tabObj?.title || state.activeTitle} — ${tabObj?.url || state.activeUrl}`
+                }
+              ]
+            }
+            return rich
+          },
+          { tabId: routedTabId, taskKey }
+        )
       }
 
       case 'chrome_click': {
@@ -1965,13 +2404,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           y: typeof args.y === 'number' ? args.y : undefined
         }
         const detail = target.ref || target.selector || `(${target.x}, ${target.y})`
-        return await runAiAction('点击', detail, true, async () => {
-          await ensureAttachedForAi(optTabId)
-          const pt = await cdp.resolveTargetPoint(target)
-          emitAiCursor(pt.x, pt.y, 'click', `点击 ${pt.label}`, pt.box)
-          await cdp.clickAt(pt.x, pt.y, args.doubleClick ? 2 : 1)
-          return { ok: true, clicked: pt }
-        })
+        return await runAiActionForTab(
+          queueKeyForTab,
+          '点击',
+          detail,
+          true,
+          async () => {
+            const tid = await ensureAttachedForAi(routedTabId, undefined, {
+              taskKey,
+              taskLabel: optTaskLabel,
+              makeActive: !state.activeTabId
+            })
+            const pt = await cdp.resolveTargetPoint(target, tid)
+            emitAiCursor(pt.x, pt.y, 'click', `点击 ${pt.label}`, pt.box, tid)
+            await cdp.clickAt(pt.x, pt.y, args.doubleClick ? 2 : 1, tid)
+            return { ok: true, tabId: tid, clicked: pt }
+          },
+          { tabId: routedTabId, taskKey }
+        )
       }
 
       case 'chrome_type': {
@@ -1980,166 +2430,257 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           ref: typeof args.ref === 'string' ? args.ref : undefined,
           selector: typeof args.selector === 'string' ? args.selector : undefined
         }
-        const preRef = target.ref ? cdp.getRef(target.ref) : undefined
+        const preRef = target.ref ? cdp.getRef(target.ref, routedTabId) : undefined
         const likelyPassword =
           preRef?.type === 'password' ||
           Boolean(target.selector && /password|passwd|pwd/i.test(target.selector))
         // Never leak unconfirmed text into aiStatusText or action log before password check!
         const safeTargetLabel = target.ref || target.selector || '当前焦点'
         const initialDetail = `${safeTargetLabel} (${text.length} 字符)`
-        return await runAiAction('输入文本', initialDetail, true, async () => {
-          await ensureAttachedForAi(optTabId)
-          let isPassword = likelyPassword
-          const deepActiveJs = `(() => {
-            let a = document.activeElement;
-            for (let i = 0; i < 6 && a; i++) {
-              if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; }
-              if (a.tagName === 'IFRAME') {
-                try { if (a.contentDocument && a.contentDocument.activeElement) { a = a.contentDocument.activeElement; continue; } } catch {}
+        return await runAiActionForTab(
+          queueKeyForTab,
+          '输入文本',
+          initialDetail,
+          true,
+          async () => {
+            const tid = await ensureAttachedForAi(routedTabId, undefined, {
+              taskKey,
+              taskLabel: optTaskLabel,
+              makeActive: !state.activeTabId
+            })
+            let isPassword = likelyPassword
+            const deepActiveJs = `(() => {
+              let a = document.activeElement;
+              for (let i = 0; i < 6 && a; i++) {
+                if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; }
+                if (a.tagName === 'IFRAME') {
+                  try { if (a.contentDocument && a.contentDocument.activeElement) { a = a.contentDocument.activeElement; continue; } } catch {}
+                }
+                break;
               }
-              break;
-            }
-            return a;
-          })()`
+              return a;
+            })()`
 
-          if (target.ref || target.selector) {
-            const pt = await cdp.resolveTargetPoint(target)
-            if (pt.isPassword) isPassword = true
-            await cdp.clickAt(pt.x, pt.y, 1)
-            if (!isPassword) {
+            if (target.ref || target.selector) {
+              const pt = await cdp.resolveTargetPoint(target, tid)
+              if (pt.isPassword) isPassword = true
+              await cdp.clickAt(pt.x, pt.y, 1, tid)
+              if (!isPassword) {
+                const deepPwd = await cdp
+                  .evalJs<boolean>(
+                    `(() => { const a = ${deepActiveJs}; return Boolean(a && a.tagName === 'INPUT' && String(a.getAttribute('type') || '').toLowerCase() === 'password'); })()`,
+                    tid
+                  )
+                  .catch(() => false)
+                if (deepPwd) isPassword = true
+              }
+              emitAiCursor(pt.x, pt.y, 'type', `输入 "${isPassword ? '••••••' : text.slice(0, 18)}"`, pt.box, tid)
+            } else {
               const deepPwd = await cdp
                 .evalJs<boolean>(
-                  `(() => { const a = ${deepActiveJs}; return Boolean(a && a.tagName === 'INPUT' && String(a.getAttribute('type') || '').toLowerCase() === 'password'); })()`
+                  `(() => { const a = ${deepActiveJs}; return Boolean(a && a.tagName === 'INPUT' && String(a.getAttribute('type') || '').toLowerCase() === 'password'); })()`,
+                  tid
                 )
                 .catch(() => false)
               if (deepPwd) isPassword = true
-            }
-            emitAiCursor(pt.x, pt.y, 'type', `输入 "${isPassword ? '••••••' : text.slice(0, 18)}"`, pt.box)
-          } else {
-            const deepPwd = await cdp
-              .evalJs<boolean>(
-                `(() => { const a = ${deepActiveJs}; return Boolean(a && a.tagName === 'INPUT' && String(a.getAttribute('type') || '').toLowerCase() === 'password'); })()`
+              const vp = cdp.getViewport(tid)
+              emitAiCursor(
+                vp.width / 2,
+                vp.height / 2,
+                'type',
+                `输入 "${isPassword ? '••••••' : text.slice(0, 18)}"`,
+                undefined,
+                tid
               )
-              .catch(() => false)
-            if (deepPwd) isPassword = true
-            emitAiCursor(
-              state.viewportWidth / 2,
-              state.viewportHeight / 2,
-              'type',
-              `输入 "${isPassword ? '••••••' : text.slice(0, 18)}"`
-            )
-          }
+            }
 
-          if (args.clear) {
-            // Deep Shadow DOM / same-origin iframe + React/Vue controlled input + contenteditable clear
-            await cdp.evalJs(`(() => {
-              const a = ${deepActiveJs};
-              if (!a) return;
-              const doc = a.ownerDocument || document;
-              const win = doc.defaultView || window;
-              if (a.isContentEditable) {
-                try {
-                  doc.execCommand('selectAll', false);
-                  doc.execCommand('delete', false);
-                } catch {
-                  a.textContent = '';
+            if (args.clear) {
+              // Deep Shadow DOM / same-origin iframe + React/Vue controlled input + contenteditable clear
+              await cdp.evalJs(
+                `(() => {
+                const a = ${deepActiveJs};
+                if (!a) return;
+                const doc = a.ownerDocument || document;
+                const win = doc.defaultView || window;
+                if (a.isContentEditable) {
+                  try {
+                    doc.execCommand('selectAll', false);
+                    doc.execCommand('delete', false);
+                  } catch {
+                    a.textContent = '';
+                  }
+                  a.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+                  return;
                 }
-                a.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
-                return;
-              }
-              if (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') {
-                const proto = a.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
-                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                if (setter) setter.call(a, '');
-                else a.value = '';
-                a.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
-                a.dispatchEvent(new win.Event('change', { bubbles: true }));
-              }
-            })()`)
-          }
-          await cdp.insertText(text)
-          if (args.submit) await cdp.pressNamedKey('Enter')
-          return { ok: true, typed: text.length, masked: isPassword }
-        })
+                if (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') {
+                  const proto = a.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+                  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                  if (setter) setter.call(a, '');
+                  else a.value = '';
+                  a.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+                  a.dispatchEvent(new win.Event('change', { bubbles: true }));
+                }
+              })()`,
+                tid
+              )
+            }
+            await cdp.insertText(text, tid)
+            if (args.submit) await cdp.pressNamedKey('Enter', 0, tid)
+            return { ok: true, tabId: tid, typed: text.length, masked: isPassword }
+          },
+          { tabId: routedTabId, taskKey }
+        )
       }
 
       case 'chrome_press_key': {
         const key = String(args.key || 'Enter')
-        return await runAiAction('按键', key, true, async () => {
-          await ensureAttachedForAi(optTabId)
-          await cdp.pressNamedKey(key)
-          return { ok: true, key }
-        })
+        return await runAiActionForTab(
+          queueKeyForTab,
+          '按键',
+          key,
+          true,
+          async () => {
+            const tid = await ensureAttachedForAi(routedTabId, undefined, {
+              taskKey,
+              taskLabel: optTaskLabel,
+              makeActive: !state.activeTabId
+            })
+            await cdp.pressNamedKey(key, 0, tid)
+            return { ok: true, tabId: tid, key }
+          },
+          { tabId: routedTabId, taskKey }
+        )
       }
 
       case 'chrome_scroll': {
         const deltaY = typeof args.deltaY === 'number' ? args.deltaY : 480
         const deltaX = typeof args.deltaX === 'number' ? args.deltaX : 0
-        return await runAiAction('滚动页面', `dy=${deltaY}`, true, async () => {
-          await ensureAttachedForAi(optTabId)
-          const cx = Math.round(state.viewportWidth / 2)
-          const cy = Math.round(state.viewportHeight / 2)
-          emitAiCursor(cx, cy, 'scroll', deltaY >= 0 ? '向下滚动' : '向上滚动')
-          await cdp.dispatchWheel(cx, cy, deltaX, deltaY)
-          return { ok: true, deltaX, deltaY }
-        })
+        return await runAiActionForTab(
+          queueKeyForTab,
+          '滚动页面',
+          `dy=${deltaY}`,
+          true,
+          async () => {
+            const tid = await ensureAttachedForAi(routedTabId, undefined, {
+              taskKey,
+              taskLabel: optTaskLabel,
+              makeActive: !state.activeTabId
+            })
+            const vp = cdp.getViewport(tid)
+            const cx = Math.round(vp.width / 2)
+            const cy = Math.round(vp.height / 2)
+            emitAiCursor(cx, cy, 'scroll', deltaY >= 0 ? '向下滚动' : '向上滚动', undefined, tid)
+            await cdp.dispatchWheel(cx, cy, deltaX, deltaY, tid)
+            return { ok: true, tabId: tid, deltaX, deltaY }
+          },
+          { tabId: routedTabId, taskKey }
+        )
       }
 
       case 'chrome_wait': {
         const timeoutMs = Math.min(30_000, Math.max(200, Number(args.timeoutMs || 8000)))
         const text = typeof args.text === 'string' ? args.text : ''
         const selector = typeof args.selector === 'string' ? args.selector : ''
-        return await runAiAction('等待条件', text || selector || `${timeoutMs}ms`, false, async () => {
-          await ensureAttachedForAi(optTabId)
-          if (!text && !selector) {
-            await new Promise((r) => setTimeout(r, timeoutMs))
-            return { ok: true, waitedMs: timeoutMs }
-          }
-          const deadline = Date.now() + timeoutMs
-          while (Date.now() < deadline) {
-            const matched = await cdp.evalJs<boolean>(`(() => {
-              if (${JSON.stringify(selector)} && document.querySelector(${JSON.stringify(selector)})) return true;
-              if (${JSON.stringify(text)} && (document.body?.innerText || '').includes(${JSON.stringify(text)})) return true;
-              return false;
-            })()`)
-            if (matched) return { ok: true, matched: text || selector }
-            await new Promise((r) => setTimeout(r, 250))
-          }
-          throw new Error(`等待超时 (${timeoutMs}ms): ${text || selector}`)
-        })
+        return await runAiActionForTab(
+          queueKeyForTab,
+          '等待条件',
+          text || selector || `${timeoutMs}ms`,
+          false,
+          async () => {
+            const tid = await ensureAttachedForAi(routedTabId, undefined, {
+              taskKey,
+              taskLabel: optTaskLabel,
+              makeActive: !state.activeTabId
+            })
+            if (!text && !selector) {
+              await new Promise((r) => setTimeout(r, timeoutMs))
+              return { ok: true, tabId: tid, waitedMs: timeoutMs }
+            }
+            const deadline = Date.now() + timeoutMs
+            while (Date.now() < deadline) {
+              const matched = await cdp.evalJs<boolean>(
+                `(() => {
+                if (${JSON.stringify(selector)} && document.querySelector(${JSON.stringify(selector)})) return true;
+                if (${JSON.stringify(text)} && (document.body?.innerText || '').includes(${JSON.stringify(text)})) return true;
+                return false;
+              })()`,
+                tid
+              )
+              if (matched) return { ok: true, tabId: tid, matched: text || selector }
+              await new Promise((r) => setTimeout(r, 250))
+            }
+            throw new Error(`等待超时 (${timeoutMs}ms): ${text || selector}`)
+          },
+          { tabId: routedTabId, taskKey }
+        )
       }
 
       case 'chrome_eval': {
         const expression = String(args.expression || '')
-        return await runAiAction('执行 JS', expression.slice(0, 48), true, async () => {
-          await ensureAttachedForAi(optTabId)
-          const value = await cdp.evalJs(expression)
-          return { ok: true, value }
-        })
+        return await runAiActionForTab(
+          queueKeyForTab,
+          '执行 JS',
+          expression.slice(0, 48),
+          true,
+          async () => {
+            const tid = await ensureAttachedForAi(routedTabId, undefined, {
+              taskKey,
+              taskLabel: optTaskLabel,
+              makeActive: !state.activeTabId
+            })
+            const value = await cdp.evalJs(expression, tid)
+            return { ok: true, tabId: tid, value }
+          },
+          { tabId: routedTabId, taskKey }
+        )
       }
 
       case 'chrome_set_viewport': {
         const device = (args.device === 'desktop' || args.device === 'tablet' || args.device === 'mobile'
           ? args.device
           : 'auto') as DevicePreset
-        return await runAiAction('切换视口', device, true, async () => {
-          await ensureAttachedForAi(optTabId)
-          const vp = await cdp.setDevicePreset(device)
-          state.devicePreset = device
-          state.viewportWidth = vp.width
-          state.viewportHeight = vp.height
-          pushState()
-          return { ok: true, device, viewport: vp }
-        })
+        return await runAiActionForTab(
+          queueKeyForTab,
+          '切换视口',
+          device,
+          true,
+          async () => {
+            const tid = await ensureAttachedForAi(routedTabId, undefined, {
+              taskKey,
+              taskLabel: optTaskLabel,
+              makeActive: !state.activeTabId
+            })
+            const vp = await cdp.setDevicePreset(device, tid)
+            if (tid === state.activeTabId) {
+              state.devicePreset = device
+              state.viewportWidth = vp.width
+              state.viewportHeight = vp.height
+              pushState()
+            }
+            return { ok: true, tabId: tid, device, viewport: vp }
+          },
+          { tabId: routedTabId, taskKey }
+        )
       }
 
       case 'chrome_inspect_element': {
         const x = Number(args.x || 0)
         const y = Number(args.y || 0)
-        return await runAiAction('检查元素', `(${x}, ${y})`, false, async () => {
-          await ensureAttachedForAi(optTabId)
-          return { element: await cdp.inspectAt(x, y) }
-        })
+        return await runAiActionForTab(
+          queueKeyForTab,
+          '检查元素',
+          `(${x}, ${y})`,
+          false,
+          async () => {
+            const tid = await ensureAttachedForAi(routedTabId, undefined, {
+              taskKey,
+              taskLabel: optTaskLabel,
+              makeActive: !state.activeTabId
+            })
+            return { tabId: tid, element: await cdp.inspectAt(x, y, tid) }
+          },
+          { tabId: routedTabId, taskKey }
+        )
       }
 
       case 'chrome_open_pip': {
@@ -2150,19 +2691,43 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
 
       case 'chrome_finish_session': {
-        const closeAll = args.closeAll === true || !optTabId
-        const next = await releaseOperatedTab(optTabId, closeAll)
-        return { ok: true, pipOpen: next.pipOpen, remainingOperatedTabs: next.operatedTabIds.length }
+        const explicitCloseAll = args.closeAll === true
+        if (explicitCloseAll || (!optTabId && !taskKey)) {
+          const next = await releaseOperatedTab(undefined, true)
+          return { ok: true, pipOpen: next.pipOpen, remainingOperatedTabs: next.operatedTabIds.length }
+        }
+        if (optTabId) {
+          const next = await releaseOperatedTab(optTabId, false)
+          return { ok: true, tabId: optTabId, pipOpen: next.pipOpen, remainingOperatedTabs: next.operatedTabIds.length }
+        }
+        // Release ONLY all tabs belonging to the specified task/sessionId without touching other parallel tasks!
+        const taskTabs = state.operatedTabIds.filter((id) => tabTaskMeta.get(id)?.taskKey === taskKey)
+        const fallbackTab = taskKey ? taskLastTab.get(taskKey) : undefined
+        const targets = taskTabs.length > 0 ? taskTabs : fallbackTab ? [fallbackTab] : []
+        let latestState: StageState = state
+        for (const tid of targets) {
+          latestState = await releaseOperatedTab(tid, false)
+        }
+        return {
+          ok: true,
+          taskId: taskKey,
+          releasedTabIds: targets,
+          pipOpen: latestState.pipOpen,
+          remainingOperatedTabs: latestState.operatedTabIds.length
+        }
       }
 
       case 'chrome_focus_tab': {
-        return await focusChromeTab(optTabId)
+        return await focusChromeTab(routedTabId)
       }
 
       case 'chrome_request_human': {
         const reason = String(args.reason || '请协助完成当前页面操作（如登录/验证）')
         const timeoutMs = Math.min(300_000, Math.max(5_000, Number(args.timeoutMs || 120_000)))
         pipDismissedByUser = false
+        if (routedTabId && routedTabId !== state.activeTabId && cdp.isConnected) {
+          await attachTabById(routedTabId, { makeActive: true }).catch(() => {})
+        }
         if (pendingHumanResolver) {
           const prev = pendingHumanResolver
           pendingHumanResolver = null
@@ -2209,13 +2774,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
       case 'chrome_diagnostics': {
         const limit = typeof args.limit === 'number' ? args.limit : 20
+        const targetId = routedTabId
+        const tabBucket = targetId ? tabDiagnostics.get(targetId) : undefined
+        const tabObj = targetId ? tabs.find((t) => t.id === targetId) : undefined
+        const cLogs = tabBucket ? tabBucket.consoleLogs : consoleLogs
+        const nErrs = tabBucket ? tabBucket.networkErrors : networkErrors
         return {
-          url: state.activeUrl,
-          title: state.activeTitle,
-          consoleErrorCount: state.consoleErrorCount,
-          networkErrorCount: state.networkErrorCount,
-          consoleLogs: consoleLogs.slice(0, limit),
-          networkErrors: networkErrors.slice(0, limit)
+          tabId: targetId || state.activeTabId,
+          url: tabObj?.url || state.activeUrl,
+          title: tabObj?.title || state.activeTitle,
+          consoleErrorCount: cLogs.filter((l) => l.level === 'error').length,
+          networkErrorCount: nErrs.length,
+          consoleLogs: cLogs.slice(0, limit),
+          networkErrors: nErrs.slice(0, limit)
         }
       }
 
@@ -2235,8 +2806,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!pipManager.isOpeningOrOpen && !state.pipOpen && !state.pipPinned && state.operatedTabIds.length === 0) {
         ws.sendJson({ type: 'close' })
       }
-      ws.sendJson({ type: 'state', state: { ...state, operatedTabIds: [...state.operatedTabIds] } })
-      ws.sendJson({ type: 'tabs', tabs: [...tabs], activeTabId: state.activeTabId, operatedTabIds: [...state.operatedTabIds] })
+      syncDerivedTaskState()
+      ws.sendJson({
+        type: 'state',
+        state: {
+          ...state,
+          operatedTabIds: [...state.operatedTabIds],
+          busyTabIds: [...state.busyTabIds],
+          activeTasks: state.activeTasks.map((t) => ({ ...t, tabIds: [...t.tabIds] }))
+        }
+      })
+      ws.sendJson({
+        type: 'tabs',
+        tabs: [...tabs],
+        activeTabId: state.activeTabId,
+        operatedTabIds: [...state.operatedTabIds],
+        busyTabIds: [...state.busyTabIds],
+        activeTasks: state.activeTasks.map((t) => ({ ...t, tabIds: [...t.tabIds] }))
+      })
       if (lastFrame) {
         if (typeof ws.sendBinary === 'function') {
           ws.sendBinary(

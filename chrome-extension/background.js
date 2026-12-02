@@ -1,13 +1,14 @@
-// Chrome Live Stage MV3 Bridge — Zero-restart multi-profile Chrome connection for Orca (v0.3.3).
+// Chrome Live Stage MV3 Bridge — Zero-restart multi-profile & multi-tab parallel Chrome connection for Orca (v0.4.0).
 const DEFAULT_PORT = 19222;
 const WS_KEEPALIVE_MS = 20_000;
 const RECONNECT_BACKOFF_MS = [1000, 2000, 5000, 15000, 30000];
-const SESSION_KEY = 'orcaBridgeSessionV1';
+const SESSION_KEY = 'orcaBridgeSessionV2';
 
 let ws = null;
 let bridgePort = DEFAULT_PORT;
-let attachedTabId = null;
-let switchingDetachTabId = null;
+const attachedTabIds = new Set();
+let lastAttachedTabId = null;
+const expectedDetachTabs = new Set();
 let connected = false;
 let lastStatus = '正在连接 Orca…';
 let extClientId = '';
@@ -19,14 +20,25 @@ let lastActiveAt = 0;
 let reconnectAttempt = 0;
 let reconnectTimer = null;
 let wsPingTimer = null;
-const orcaGroupByWindow = new Map();
+const orcaGroupByKey = new Map();
+const tabGroupKeyByTab = new Map();
 const orcaOwnedGroupIds = new Set();
 const groupedByOrcaTabs = new Set();
-let debuggerQueue = Promise.resolve();
+const tabDebuggerQueues = new Map();
 
-function enqueueDebugger(fn) {
-  const next = debuggerQueue.then(fn, fn);
-  debuggerQueue = next.then(() => undefined, () => undefined);
+function enqueueTabDebugger(tabIdNum, fn) {
+  const key = typeof tabIdNum === 'number' && Number.isFinite(tabIdNum) ? tabIdNum : -1;
+  const prev = tabDebuggerQueues.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = next.then(
+    () => {
+      if (tabDebuggerQueues.get(key) === cleanup) tabDebuggerQueues.delete(key);
+    },
+    () => {
+      if (tabDebuggerQueues.get(key) === cleanup) tabDebuggerQueues.delete(key);
+    }
+  );
+  tabDebuggerQueues.set(key, cleanup);
   return next;
 }
 
@@ -47,15 +59,17 @@ function persistSessionState() {
             focusedWindowId,
             lastFocusedAt,
             lastActiveAt,
-            attachedTabId,
+            lastAttachedTabId,
+            attachedTabIds: [...attachedTabIds],
             groupedByOrcaTabs: [...groupedByOrcaTabs],
-            orcaGroupByWindow: [...orcaGroupByWindow.entries()],
+            orcaGroupByKey: [...orcaGroupByKey.entries()],
+            tabGroupKeyByTab: [...tabGroupKeyByTab.entries()],
             orcaOwnedGroupIds: [...orcaOwnedGroupIds]
           }
         })
         .catch?.(() => {});
       chrome.storage.local
-        .set({ orcaOwnedGroupIds: [...orcaOwnedGroupIds].slice(-20) })
+        .set({ orcaOwnedGroupIds: [...orcaOwnedGroupIds].slice(-40) })
         .catch?.(() => {});
     } catch {
       // ignore
@@ -86,17 +100,29 @@ function restoreSessionState() {
         if (focusedWindowId === null && typeof s.focusedWindowId === 'number') focusedWindowId = s.focusedWindowId;
         if (typeof s.lastFocusedAt === 'number' && s.lastFocusedAt > lastFocusedAt) lastFocusedAt = s.lastFocusedAt;
         if (typeof s.lastActiveAt === 'number' && s.lastActiveAt > lastActiveAt) lastActiveAt = s.lastActiveAt;
-        if (attachedTabId === null && typeof s.attachedTabId === 'number') attachedTabId = s.attachedTabId;
+        if (lastAttachedTabId === null && typeof s.lastAttachedTabId === 'number') lastAttachedTabId = s.lastAttachedTabId;
+        if (Array.isArray(s.attachedTabIds)) {
+          for (const id of s.attachedTabIds) {
+            if (typeof id === 'number') attachedTabIds.add(id);
+          }
+        }
         if (Array.isArray(s.groupedByOrcaTabs)) {
           for (const id of s.groupedByOrcaTabs) {
             if (typeof id === 'number') groupedByOrcaTabs.add(id);
           }
         }
-        if (Array.isArray(s.orcaGroupByWindow)) {
-          for (const pair of s.orcaGroupByWindow) {
-            if (Array.isArray(pair) && typeof pair[0] === 'number' && typeof pair[1] === 'number' && !orcaGroupByWindow.has(pair[0])) {
-              orcaGroupByWindow.set(pair[0], pair[1]);
+        if (Array.isArray(s.orcaGroupByKey)) {
+          for (const pair of s.orcaGroupByKey) {
+            if (Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'number' && !orcaGroupByKey.has(pair[0])) {
+              orcaGroupByKey.set(pair[0], pair[1]);
               orcaOwnedGroupIds.add(pair[1]);
+            }
+          }
+        }
+        if (Array.isArray(s.tabGroupKeyByTab)) {
+          for (const pair of s.tabGroupKeyByTab) {
+            if (Array.isArray(pair) && typeof pair[0] === 'number' && typeof pair[1] === 'string' && !tabGroupKeyByTab.has(pair[0])) {
+              tabGroupKeyByTab.set(pair[0], pair[1]);
             }
           }
         }
@@ -329,11 +355,12 @@ function connect() {
       profile,
       windows,
       browserVersion: `Chrome (主浏览器扩展 · ${navigator.userAgent.match(/Chrome\/[\d.]+/)?.[0] || 'MV3'})`,
-      extVersion: chrome.runtime.getManifest?.()?.version || '0.3.3',
+      extVersion: chrome.runtime.getManifest?.()?.version || '0.4.0',
       capabilities: {
         scripting: Boolean(chrome.scripting && chrome.scripting.executeScript),
         tabGroups: Boolean(chrome.tabs.group && chrome.tabGroups),
         multiProfile: true,
+        multiTab: true,
         identity: Boolean(chrome.identity && chrome.identity.getProfileUserInfo),
         syncTabUi: true
       },
@@ -383,36 +410,54 @@ async function listNormalTabs() {
 }
 
 async function attachTab(tabIdNum) {
-  if (attachedTabId !== null && attachedTabId !== tabIdNum) {
-    switchingDetachTabId = attachedTabId;
-    try {
-      await chrome.debugger.detach({ tabId: attachedTabId }).catch(() => {});
-    } finally {
-      attachedTabId = null;
-      switchingDetachTabId = null;
-      persistSessionState();
+  if (attachedTabIds.has(tabIdNum)) {
+    lastAttachedTabId = tabIdNum;
+    return;
+  }
+  try {
+    await chrome.debugger.attach({ tabId: tabIdNum }, '1.3');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('Another debugger is already attached')) {
+      expectedDetachTabs.add(tabIdNum);
+      try {
+        await chrome.debugger.detach({ tabId: tabIdNum }).catch(() => {});
+      } finally {
+        expectedDetachTabs.delete(tabIdNum);
+      }
+      await chrome.debugger.attach({ tabId: tabIdNum }, '1.3');
+    } else {
+      throw err;
     }
   }
-  if (attachedTabId !== tabIdNum) {
-    try {
-      await chrome.debugger.attach({ tabId: tabIdNum }, '1.3');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Another debugger is already attached')) {
-        switchingDetachTabId = tabIdNum;
-        try {
-          await chrome.debugger.detach({ tabId: tabIdNum }).catch(() => {});
-        } finally {
-          switchingDetachTabId = null;
-        }
-        await chrome.debugger.attach({ tabId: tabIdNum }, '1.3');
-      } else {
-        throw err;
-      }
+  attachedTabIds.add(tabIdNum);
+  lastAttachedTabId = tabIdNum;
+  persistSessionState();
+}
+
+async function detachTabOne(tabIdNum) {
+  if (!Number.isFinite(tabIdNum)) return;
+  if (!attachedTabIds.has(tabIdNum)) return;
+  expectedDetachTabs.add(tabIdNum);
+  try {
+    await chrome.debugger.detach({ tabId: tabIdNum }).catch(() => {});
+  } finally {
+    attachedTabIds.delete(tabIdNum);
+    expectedDetachTabs.delete(tabIdNum);
+    if (lastAttachedTabId === tabIdNum) {
+      const remaining = [...attachedTabIds];
+      lastAttachedTabId = remaining.length > 0 ? remaining[remaining.length - 1] : null;
     }
-    attachedTabId = tabIdNum;
     persistSessionState();
   }
+}
+
+async function detachAllTabs() {
+  const targets = [...attachedTabIds];
+  await Promise.allSettled(targets.map((id) => enqueueTabDebugger(id, () => detachTabOne(id))));
+  attachedTabIds.clear();
+  lastAttachedTabId = null;
+  persistSessionState();
 }
 
 const ALLOWED_GROUP_COLORS = new Set(['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange']);
@@ -423,6 +468,15 @@ function isOwnedOrcaGroup(groupId, title) {
   return t === '✦ Orca AI' || t === '✋ Orca 待协助';
 }
 
+function pruneUnusedOrcaGroups() {
+  const activeKeys = new Set(tabGroupKeyByTab.values());
+  for (const key of [...orcaGroupByKey.keys()]) {
+    if (!activeKeys.has(key)) {
+      orcaGroupByKey.delete(key);
+    }
+  }
+}
+
 async function applyTabGroupInternal(tabIds, mode, groupMeta) {
   if (!chrome.tabs.group || !chrome.tabGroups) {
     return { ok: false, unsupported: true };
@@ -431,6 +485,7 @@ async function applyTabGroupInternal(tabIds, mode, groupMeta) {
   if (mode === 'clear') {
     const toUngroup = [];
     for (const id of tabIds) {
+      tabGroupKeyByTab.delete(id);
       if (groupedByOrcaTabs.has(id)) {
         groupedByOrcaTabs.delete(id);
         toUngroup.push(id);
@@ -448,8 +503,10 @@ async function applyTabGroupInternal(tabIds, mode, groupMeta) {
     if (toUngroup.length > 0) {
       await chrome.tabs.ungroup(toUngroup).catch(() => {});
     }
+    pruneUnusedOrcaGroups();
     if (groupedByOrcaTabs.size === 0) {
-      orcaGroupByWindow.clear();
+      orcaGroupByKey.clear();
+      tabGroupKeyByTab.clear();
     }
     persistSessionState();
     return { ok: true, mode: 'clear' };
@@ -464,19 +521,21 @@ async function applyTabGroupInternal(tabIds, mode, groupMeta) {
         : groupMeta && typeof groupMeta.color === 'string' && ALLOWED_GROUP_COLORS.has(groupMeta.color)
           ? groupMeta.color
           : 'purple';
+    const rawGroupKey =
+      groupMeta && typeof groupMeta.groupKey === 'string' && groupMeta.groupKey.trim()
+        ? groupMeta.groupKey.trim()
+        : '__default__';
 
     const byWin = new Map();
     for (const id of tabIds) {
       const t = await chrome.tabs.get(id).catch(() => null);
       if (!t || typeof t.windowId !== 'number') continue;
-      let existingOrcaGroup = orcaGroupByWindow.get(t.windowId);
+      const winKey = `${t.windowId}::${rawGroupKey}`;
+      const existingGroupForKey = orcaGroupByKey.get(winKey);
       // Respect user's & Codex's Tab Groups: only group ungrouped tabs or tabs already in an Orca-owned group!
-      if (typeof t.groupId === 'number' && t.groupId !== -1 && t.groupId !== existingOrcaGroup) {
+      if (typeof t.groupId === 'number' && t.groupId !== -1 && t.groupId !== existingGroupForKey) {
         const g = await chrome.tabGroups.get(t.groupId).catch(() => null);
-        if (isOwnedOrcaGroup(t.groupId, g?.title)) {
-          existingOrcaGroup = t.groupId;
-          orcaGroupByWindow.set(t.windowId, t.groupId);
-        } else {
+        if (!isOwnedOrcaGroup(t.groupId, g?.title)) {
           continue;
         }
       }
@@ -484,19 +543,26 @@ async function applyTabGroupInternal(tabIds, mode, groupMeta) {
       byWin.get(t.windowId).push(id);
     }
     for (const [winId, winTabIds] of byWin) {
-      let groupId = orcaGroupByWindow.get(winId);
+      const winKey = `${winId}::${rawGroupKey}`;
+      let groupId = orcaGroupByKey.get(winKey);
       if (typeof groupId === 'number') {
         const stillExists = await chrome.tabGroups.get(groupId).catch(() => null);
         if (!stillExists) {
-          orcaGroupByWindow.delete(winId);
+          orcaGroupByKey.delete(winKey);
           orcaOwnedGroupIds.delete(groupId);
           groupId = undefined;
         }
       }
-      // Reuse an existing Orca-owned group in this window rather than spawning duplicate pills
+      // Recover matching group for this specific task after SW restart without stealing another parallel task's group!
       if (typeof groupId !== 'number' && chrome.tabGroups.query) {
         const winGroups = await chrome.tabGroups.query({ windowId: winId }).catch(() => []);
-        const reusable = winGroups.find((g) => isOwnedOrcaGroup(g.id, g.title));
+        const usedByOtherKey = new Set();
+        for (const [k, gid] of orcaGroupByKey.entries()) {
+          if (k !== winKey) usedByOtherKey.add(gid);
+        }
+        const reusable = winGroups.find(
+          (g) => isOwnedOrcaGroup(g.id, g.title) && !usedByOtherKey.has(g.id) && (g.title === desiredTitle || rawGroupKey === '__default__')
+        );
         if (reusable && typeof reusable.id === 'number') {
           groupId = reusable.id;
         }
@@ -506,9 +572,12 @@ async function applyTabGroupInternal(tabIds, mode, groupMeta) {
           ? await chrome.tabs.group({ groupId, tabIds: winTabIds }).catch(() => null)
           : await chrome.tabs.group({ tabIds: winTabIds }).catch(() => null);
       if (typeof resolvedGroupId === 'number') {
-        orcaGroupByWindow.set(winId, resolvedGroupId);
+        orcaGroupByKey.set(winKey, resolvedGroupId);
         orcaOwnedGroupIds.add(resolvedGroupId);
-        for (const id of winTabIds) groupedByOrcaTabs.add(id);
+        for (const id of winTabIds) {
+          groupedByOrcaTabs.add(id);
+          tabGroupKeyByTab.set(id, winKey);
+        }
         await chrome.tabGroups
           .update(resolvedGroupId, {
             title: desiredTitle,
@@ -517,6 +586,7 @@ async function applyTabGroupInternal(tabIds, mode, groupMeta) {
           .catch(() => {});
       }
     }
+    pruneUnusedOrcaGroups();
     persistSessionState();
   }
   return { ok: true, mode };
@@ -590,7 +660,7 @@ async function applyTabMarkerInternal(tabIds, mode) {
 }
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (source.tabId !== attachedTabId) return;
+  if (typeof source.tabId !== 'number' || !attachedTabIds.has(source.tabId)) return;
   sendMsg({
     type: 'cdp_event',
     tabId: String(source.tabId),
@@ -600,9 +670,13 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 });
 
 chrome.debugger.onDetach.addListener((source, reason) => {
-  if (source.tabId === switchingDetachTabId) return;
-  if (source.tabId === attachedTabId) {
-    attachedTabId = null;
+  if (typeof source.tabId !== 'number') return;
+  if (expectedDetachTabs.has(source.tabId)) return;
+  if (attachedTabIds.delete(source.tabId)) {
+    if (lastAttachedTabId === source.tabId) {
+      const remaining = [...attachedTabIds];
+      lastAttachedTabId = remaining.length > 0 ? remaining[remaining.length - 1] : null;
+    }
     persistSessionState();
     sendMsg({ type: 'detached', tabId: String(source.tabId), reason });
   }
@@ -652,12 +726,18 @@ chrome.windows?.onRemoved?.addListener((windowId) => {
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
-  if (tabId === attachedTabId) {
-    attachedTabId = null;
+  if (attachedTabIds.delete(tabId)) {
+    if (lastAttachedTabId === tabId) {
+      const remaining = [...attachedTabIds];
+      lastAttachedTabId = remaining.length > 0 ? remaining[remaining.length - 1] : null;
+    }
     persistSessionState();
     sendMsg({ type: 'detached', tabId: String(tabId), reason: 'tab_closed' });
   }
-  if (groupedByOrcaTabs.delete(tabId)) {
+  const removedGroup = groupedByOrcaTabs.delete(tabId);
+  const removedKey = tabGroupKeyByTab.delete(tabId);
+  if (removedGroup || removedKey) {
+    pruneUnusedOrcaGroups();
     persistSessionState();
   }
   scheduleTabsPush();
@@ -721,7 +801,7 @@ async function handleRequest(msg) {
       } catch {
         // fallback
       }
-      const createOpts = { url: msg.url || 'about:blank', active: true };
+      const createOpts = { url: msg.url || 'about:blank', active: msg.active !== false };
       if (typeof targetWindowId === 'number') createOpts.windowId = targetWindowId;
       const tab = await chrome.tabs.create(createOpts);
       return reply(true, {
@@ -737,31 +817,24 @@ async function handleRequest(msg) {
     }
     if (action === 'closeTab') {
       const num = Number(msg.tabId);
-      await enqueueDebugger(async () => {
-        if (attachedTabId === num) {
-          switchingDetachTabId = num;
-          try {
-            await chrome.debugger.detach({ tabId: num }).catch(() => {});
-          } finally {
-            attachedTabId = null;
-            switchingDetachTabId = null;
-            persistSessionState();
-          }
-        }
+      await enqueueTabDebugger(num, async () => {
+        await detachTabOne(num);
         await chrome.tabs.remove(num);
       });
       return reply(true, { ok: true });
     }
     if (action === 'attachTab') {
       const num = Number(msg.tabId);
-      await enqueueDebugger(async () => {
+      await enqueueTabDebugger(num, async () => {
         await attachTab(num);
-        await chrome.tabs.update(num, { active: true }).catch(() => {});
+        if (msg.activate === true) {
+          await chrome.tabs.update(num, { active: true }).catch(() => {});
+        }
       });
-      return reply(true, { ok: true, tabId: String(num) });
+      return reply(true, { ok: true, tabId: String(num), attachedCount: attachedTabIds.size });
     }
     if (action === 'focusTab') {
-      const num = Number(msg.tabId || attachedTabId);
+      const num = Number(msg.tabId || lastAttachedTabId);
       if (!Number.isFinite(num)) throw new Error('无效的 tabId');
       const tab = await chrome.tabs.update(num, { active: true });
       if (tab && typeof tab.windowId === 'number') {
@@ -773,7 +846,7 @@ async function handleRequest(msg) {
       const mode = String(msg.mode || 'active');
       const rawIds = Array.isArray(msg.tabIds) ? msg.tabIds : msg.tabId ? [msg.tabId] : [];
       const tabIds = rawIds.map((x) => Number(x)).filter((n) => Number.isFinite(n));
-      const groupMeta = { title: msg.groupTitle, color: msg.groupColor };
+      const groupMeta = { title: msg.groupTitle, color: msg.groupColor, groupKey: msg.groupKey };
       const [markerRes, groupRes] = await Promise.all([
         applyTabMarkerInternal(tabIds, mode),
         applyTabGroupInternal(tabIds, mode, groupMeta)
@@ -784,7 +857,14 @@ async function handleRequest(msg) {
       const mode = String(msg.mode || 'active');
       const rawIds = Array.isArray(msg.tabIds) ? msg.tabIds : msg.tabId ? [msg.tabId] : [];
       const tabIds = rawIds.map((x) => Number(x)).filter((n) => Number.isFinite(n));
-      return reply(true, await applyTabGroupInternal(tabIds, mode, { title: msg.groupTitle, color: msg.groupColor }));
+      return reply(
+        true,
+        await applyTabGroupInternal(tabIds, mode, {
+          title: msg.groupTitle,
+          color: msg.groupColor,
+          groupKey: msg.groupKey
+        })
+      );
     }
     if (action === 'setTabMarker') {
       const mode = String(msg.mode || 'active');
@@ -793,30 +873,36 @@ async function handleRequest(msg) {
       return reply(true, await applyTabMarkerInternal(tabIds, mode));
     }
     if (action === 'detachTab') {
-      await enqueueDebugger(async () => {
-        if (attachedTabId !== null) {
-          switchingDetachTabId = attachedTabId;
-          try {
-            await chrome.debugger.detach({ tabId: attachedTabId }).catch(() => {});
-          } finally {
-            attachedTabId = null;
-            switchingDetachTabId = null;
-            persistSessionState();
-          }
+      if (msg.tabId !== undefined && msg.tabId !== null && String(msg.tabId).trim() !== '') {
+        const num = Number(msg.tabId);
+        if (Number.isFinite(num)) {
+          await enqueueTabDebugger(num, () => detachTabOne(num));
         }
-      });
-      return reply(true, { ok: true });
+      } else {
+        await detachAllTabs();
+      }
+      return reply(true, { ok: true, attachedCount: attachedTabIds.size });
     }
     if (action === 'cdp') {
-      const res = await enqueueDebugger(async () => {
-        const num = msg.tabId ? Number(msg.tabId) : attachedTabId;
-        if (typeof num !== 'number' || Number.isNaN(num)) {
-          throw new Error('尚未附加主 Chrome 标签页');
-        }
-        if (attachedTabId !== num) {
+      const num = msg.tabId ? Number(msg.tabId) : lastAttachedTabId;
+      if (typeof num !== 'number' || Number.isNaN(num)) {
+        throw new Error('尚未附加主 Chrome 标签页');
+      }
+      const res = await enqueueTabDebugger(num, async () => {
+        if (!attachedTabIds.has(num)) {
           await attachTab(num);
         }
-        return await chrome.debugger.sendCommand({ tabId: num }, msg.method, msg.params || {});
+        try {
+          return await chrome.debugger.sendCommand({ tabId: num }, msg.method, msg.params || {});
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (errMsg.includes('Debugger is not attached') || errMsg.includes('not attached')) {
+            attachedTabIds.delete(num);
+            await attachTab(num);
+            return await chrome.debugger.sendCommand({ tabId: num }, msg.method, msg.params || {});
+          }
+          throw err;
+        }
       });
       return reply(true, res ?? {});
     }
@@ -832,9 +918,10 @@ chrome.runtime.onMessage.addListener((req, _sender, sendResponse) => {
     sendResponse({
       connected,
       bridgePort,
-      attachedTabId,
+      attachedTabId: lastAttachedTabId,
+      attachedTabIds: [...attachedTabIds],
       lastStatus,
-      extVersion: chrome.runtime.getManifest?.()?.version || '0.3.3',
+      extVersion: chrome.runtime.getManifest?.()?.version || '0.4.0',
       profileEmail: cachedProfile.email || '',
       customProfileLabel
     });
@@ -863,7 +950,7 @@ chrome.runtime.onMessage.addListener((req, _sender, sendResponse) => {
   if (req.type === 'popup_attach_current') {
     chrome.tabs.query({ active: true, currentWindow: true }).then(async ([tab]) => {
       if (tab && typeof tab.id === 'number') {
-        await enqueueDebugger(() => attachTab(tab.id));
+        await enqueueTabDebugger(tab.id, () => attachTab(tab.id));
         sendMsg({ type: 'focus_tab', tabId: String(tab.id) });
       }
       sendResponse({ ok: true });

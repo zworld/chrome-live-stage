@@ -4,7 +4,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
-import { stripOrcaTitlePrefix } from './cdp-client'
+import { CdpPageClient, stripOrcaTitlePrefix } from './cdp-client'
 import {
   isAutoProfileQuery,
   matchChromeProfile,
@@ -240,6 +240,10 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.ok(html.includes('restoreFromIcon'))
     assert.ok(html.includes('__onPipHostState'))
     assert.ok(html.includes('pipVisibility'))
+    assert.ok(html.includes('busyTabIds'))
+    assert.ok(html.includes('activeTasks'))
+    assert.ok(html.includes('mini-task-tag'))
+    assert.ok(html.includes('findTaskForTab'))
 
     const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
     const packed = encodeBinaryPipFrame(
@@ -818,5 +822,230 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     )
     assert.equal(handoff.title, '✋ 登录授权')
     assert.equal(handoff.color, 'orange')
+  })
+
+  test('CdpPageClient + ChromeExtensionBridge support true concurrent multi-tab attach, isolated refs, per-task groups, and independent detach', async () => {
+    const sent: Array<Record<string, unknown>> = []
+    let msgHandler: ((raw: string) => void) | null = null
+    const attachedSet = new Set<string>()
+    const finishOrder: string[] = []
+
+    const fakeWs = {
+      open: true,
+      sendJson: (obj: unknown) => {
+        const msg = obj as Record<string, unknown>
+        sent.push(msg)
+        const reqId = String(msg.reqId || '')
+        const action = String(msg.action || '')
+        if (action === 'attachTab') {
+          attachedSet.add(String(msg.tabId))
+          msgHandler?.(JSON.stringify({ type: 'reply', reqId, ok: true, result: { ok: true, tabId: msg.tabId } }))
+          return
+        }
+        if (action === 'detachTab') {
+          if (msg.tabId) attachedSet.delete(String(msg.tabId))
+          else attachedSet.clear()
+          msgHandler?.(JSON.stringify({ type: 'reply', reqId, ok: true, result: { ok: true } }))
+          return
+        }
+        if (action === 'syncTabUi') {
+          msgHandler?.(JSON.stringify({ type: 'reply', reqId, ok: true, result: { ok: true } }))
+          return
+        }
+        if (action === 'cdp') {
+          const tabId = String(msg.tabId || '')
+          const method = String(msg.method || '')
+          const params = (msg.params || {}) as Record<string, unknown>
+          if (method === 'Page.getLayoutMetrics') {
+            msgHandler?.(
+              JSON.stringify({
+                type: 'reply',
+                reqId,
+                ok: true,
+                result: { cssVisualViewport: { clientWidth: tabId === '101' ? 1200 : 1440, clientHeight: 800 } }
+              })
+            )
+            return
+          }
+          if (method === 'Runtime.evaluate') {
+            const expr = String(params.expression || '')
+            if (expr.includes('SLOW_TAB_101')) {
+              setTimeout(() => {
+                finishOrder.push('101')
+                msgHandler?.(JSON.stringify({ type: 'reply', reqId, ok: true, result: { result: { value: 'res_101' } } }))
+              }, 90)
+              return
+            }
+            if (expr.includes('FAST_TAB_202')) {
+              setTimeout(() => {
+                finishOrder.push('202')
+                msgHandler?.(JSON.stringify({ type: 'reply', reqId, ok: true, result: { result: { value: 'res_202' } } }))
+              }, 10)
+              return
+            }
+            if (expr.includes('data-orca-ref') && expr.includes('walkRoot')) {
+              const title = tabId === '101' ? 'Task A Page' : 'Task B Page'
+              const btnName = tabId === '101' ? 'Submit A' : 'Submit B'
+              msgHandler?.(
+                JSON.stringify({
+                  type: 'reply',
+                  reqId,
+                  ok: true,
+                  result: {
+                    result: {
+                      value: {
+                        url: `https://tab-${tabId}.example`,
+                        title,
+                        viewport: { width: tabId === '101' ? 1200 : 1440, height: 800 },
+                        elements: [{ ref: '@e1', tag: 'button', role: 'button', name: btnName, x: 50, y: 60, width: 80, height: 30 }],
+                        textPreview: title
+                      }
+                    }
+                  }
+                })
+              )
+              return
+            }
+          }
+          msgHandler?.(JSON.stringify({ type: 'reply', reqId, ok: true, result: {} }))
+        }
+      },
+      onMessage: (cb: (raw: string) => void) => {
+        msgHandler = cb
+      },
+      onClose: () => {},
+      close: () => {
+        fakeWs.open = false
+      }
+    } as unknown as SimpleWsClient
+
+    const consoleByTab = new Map<string, string[]>()
+    const bridge = new ChromeExtensionBridge({
+      expectedExtVersion: '0.4.0',
+      onConnected: () => {},
+      onDisconnected: () => {},
+      onTabsChanged: () => {},
+      onFocusTab: () => {},
+      onCdpEvent: (tabId, method, params) => cdp.handleExternalCdpEvent(tabId, method, params),
+      onTabDetached: (tabId) => cdp.handleExternalDetach(tabId)
+    })
+    const cdp = new CdpPageClient({
+      onFrame: () => {},
+      onConsole: (entry, tabId) => {
+        const key = tabId || 'none'
+        consoleByTab.set(key, [...(consoleByTab.get(key) || []), entry.text])
+      },
+      onNetworkError: () => {},
+      onNavigation: () => {},
+      onDisconnected: () => {},
+      onLog: () => {}
+    })
+    cdp.setExtensionBridge(bridge)
+
+    bridge.attachSocket(fakeWs)
+    msgHandler?.(
+      JSON.stringify({
+        type: 'hello',
+        clientId: 'cid_multi',
+        extVersion: '0.4.0',
+        capabilities: { scripting: true, multiProfile: true, multiTab: true, syncTabUi: true },
+        tabs: [
+          { id: '101', title: 'Task A Page', url: 'https://tab-101.example', type: 'page', windowId: 1 },
+          { id: '202', title: 'Task B Page', url: 'https://tab-202.example', type: 'page', windowId: 1 }
+        ]
+      })
+    )
+    cdp.useExtensionMode(true)
+    assert.equal(bridge.supportsMultiTab, true)
+
+    // Attach both tabs simultaneously without detaching Tab 101!
+    await cdp.attachToTab({ id: '101', title: 'Task A', url: 'https://tab-101.example', type: 'page' }, 'balanced', {
+      startStream: false,
+      makeActive: true
+    })
+    await cdp.attachToTab({ id: '202', title: 'Task B', url: 'https://tab-202.example', type: 'page' }, 'balanced', {
+      startStream: false,
+      makeActive: false
+    })
+    assert.deepEqual(cdp.attachedTabIds.sort(), ['101', '202'])
+    assert.equal(cdp.currentTabId, '101')
+    assert.equal(attachedSet.has('101'), true)
+    assert.equal(attachedSet.has('202'), true)
+    assert.equal(cdp.getViewport('101').width, 1200)
+    assert.equal(cdp.getViewport('202').width, 1440)
+
+    // True parallel CDP execution: fast Tab 202 completes BEFORE slow Tab 101 finishes!
+    const [r101, r202] = await Promise.all([
+      cdp.evalJs<string>('"SLOW_TAB_101"', '101'),
+      cdp.evalJs<string>('"FAST_TAB_202"', '202')
+    ])
+    assert.equal(r101, 'res_101')
+    assert.equal(r202, 'res_202')
+    assert.deepEqual(finishOrder, ['202', '101'])
+
+    // Isolated per-tab @e1 refs (zero cross-contamination!)
+    await Promise.all([cdp.getPageSnapshot(50, '101'), cdp.getPageSnapshot(50, '202')])
+    assert.equal(cdp.getRef('@e1', '101')?.name, 'Submit A')
+    assert.equal(cdp.getRef('@e1', '202')?.name, 'Submit B')
+
+    // Per-tab CDP event routing
+    msgHandler?.(
+      JSON.stringify({
+        type: 'cdp_event',
+        tabId: '202',
+        method: 'Runtime.consoleAPICalled',
+        params: { type: 'error', args: [{ value: 'err-on-202' }] }
+      })
+    )
+    assert.deepEqual(consoleByTab.get('202'), ['err-on-202'])
+    assert.equal(consoleByTab.has('101'), false)
+
+    // Independent per-task groupKey forwarding
+    await bridge.syncTabUi(['101'], 'active', { title: '🔍 止血表单验证', color: 'pink', groupKey: 'task_a' })
+    await bridge.syncTabUi(['202'], 'active', { title: '🧪 覆盖率验证', color: 'green', groupKey: 'task_b' })
+    const groupCalls = sent.filter((m) => m.action === 'syncTabUi')
+    assert.equal(groupCalls.length, 2)
+    assert.equal(groupCalls[0].groupKey, 'task_a')
+    assert.equal(groupCalls[1].groupKey, 'task_b')
+
+    // Detaching Tab 101 leaves Tab 202 attached and intact!
+    cdp.detachTab('101')
+    assert.equal(cdp.isTabAttached('101'), false)
+    assert.equal(cdp.isTabAttached('202'), true)
+    assert.equal(attachedSet.has('101'), false)
+    assert.equal(attachedSet.has('202'), true)
+
+    bridge.close()
+  })
+
+  test('MCP tools expose tabId, task, and sessionId for parallel multi-task routing', () => {
+    const parallelToolNames = [
+      'chrome_new_tab',
+      'chrome_navigate',
+      'chrome_snapshot',
+      'chrome_screenshot',
+      'chrome_click',
+      'chrome_type',
+      'chrome_press_key',
+      'chrome_scroll',
+      'chrome_wait',
+      'chrome_eval',
+      'chrome_set_viewport',
+      'chrome_inspect_element',
+      'chrome_finish_session',
+      'chrome_focus_tab',
+      'chrome_request_human',
+      'chrome_diagnostics'
+    ]
+    for (const toolName of parallelToolNames) {
+      const def = worker.MCP_TOOLS.find((t) => t.name === toolName)
+      assert.ok(def, `missing tool ${toolName}`)
+      const props = (def.inputSchema as { properties?: Record<string, unknown> }).properties || {}
+      assert.ok(Boolean(props.task), `${toolName} should accept task`)
+      assert.ok(Boolean(props.sessionId), `${toolName} should accept sessionId`)
+      if (toolName !== 'chrome_new_tab') {
+        assert.ok(Boolean(props.tabId), `${toolName} should accept tabId`)
+      }
+    }
   })
 })

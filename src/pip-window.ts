@@ -375,8 +375,17 @@ export function renderPipHtml(mcpPort: number, token = ''): string {
   }
   .mini-dot { width: 5px; height: 5px; border-radius: 50%; background: #475569; flex-shrink: 0; }
   .mini-card.active .mini-dot { background: #38bdf8; }
-  .mini-card.ai-active .mini-dot { background: #60a5fa; animation: pulse 1s infinite; }
+  .mini-card.ai-active .mini-dot { background: #60a5fa; animation: pulse 1s infinite; box-shadow: 0 0 6px rgba(96, 165, 250, 0.9); }
+  .mini-card.ai-active { box-shadow: 0 0 0 1px rgba(96, 165, 250, 0.45); }
   .mini-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mini-task-tag {
+    position: absolute; bottom: 3px; left: 3px; max-width: calc(100% - 6px);
+    padding: 1px 5px; border-radius: 999px;
+    background: rgba(15, 23, 42, 0.84); border: 1px solid rgba(255,255,255,0.16);
+    color: #f8fafc; font-size: 8.5px; font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    pointer-events: none;
+  }
 
   /* Compact single-row tab pill rail on short PiP heights (<300px) so viewport always gets >=75% height */
   @media (max-height: 300px) {
@@ -580,9 +589,21 @@ const aiDotLbl = document.getElementById('aiDotLbl');
 const stage = document.getElementById('stage');
 const ime = document.getElementById('ime');
 
-let state = { connected: false, viewportWidth: 1280, viewportHeight: 800, aiPaused: false, humanRequestReason: null, activeTabId: null, operatedTabIds: [], pipPinned: false, autoCloseCountdownSec: null, activeProfileName: null, activeProfileEmail: null, activeProfileDir: null, pinnedProfile: null, extensionNeedsRefresh: false };
+let state = { connected: false, viewportWidth: 1280, viewportHeight: 800, aiPaused: false, humanRequestReason: null, activeTabId: null, operatedTabIds: [], busyTabIds: [], activeTasks: [], pipPinned: false, autoCloseCountdownSec: null, activeProfileName: null, activeProfileEmail: null, activeProfileDir: null, pinnedProfile: null, extensionNeedsRefresh: false };
 let tabs = [];
 let operatedTabIds = [];
+let busyTabIds = [];
+let activeTasks = [];
+const TASK_COLOR_HEX = {
+  purple: '#a855f7', pink: '#ec4899', blue: '#3b82f6', cyan: '#06b6d4',
+  green: '#10b981', yellow: '#eab308', orange: '#f59e0b', red: '#ef4444', grey: '#94a3b8'
+};
+function findTaskForTab(tabId) {
+  for (const tg of activeTasks) {
+    if (Array.isArray(tg.tabIds) && tg.tabIds.includes(tabId)) return tg;
+  }
+  return null;
+}
 const thumbs = new Map();
 let wallOpen = false;
 let railKey = '';
@@ -761,6 +782,7 @@ function patchCards(container, list, isWall) {
       return '<div class="mini-card" data-tab-id="' + esc(t.id) + '" title="单击切换小屏 · 双击跳回 Chrome：' + esc(t.title || t.url) + '">' +
         '<div class="mini-card-in">' +
           '<div class="mini-thumb"><span class="mini-ph">' + esc(host || 'Tab') + '</span><img style="display:none" decoding="async" alt="" />' +
+            '<span class="mini-task-tag" style="display:none"></span>' +
             '<div class="mini-acts"><button class="mini-jump" data-jump-id="' + esc(t.id) + '" aria-label="跳转标签页" title="跳转到此 Chrome 标签页">↗</button><button class="mini-jump mini-close" data-close-id="' + esc(t.id) + '" aria-label="关闭此小窗" title="关闭此小窗">×</button></div>' +
           '</div>' +
           '<div class="mini-meta"><span class="mini-dot"></span><span class="mini-title">' + esc(label) + '</span></div>' +
@@ -813,14 +835,30 @@ function patchCards(container, list, isWall) {
     const card = container.querySelector('[data-tab-id="' + CSS.escape(t.id) + '"]');
     if (!card) continue;
     const isAct = t.id === state.activeTabId;
-    const isAiAct = isAct && Boolean(state.aiBusy) && !state.aiPaused;
+    const isTabBusy = busyTabIds.includes(t.id) || (isAct && Boolean(state.aiBusy) && busyTabIds.length === 0);
+    const isAiAct = isTabBusy && !state.aiPaused;
+    const tg = findTaskForTab(t.id);
     card.classList.toggle('active', isAct);
     card.classList.toggle('ai-active', isAiAct);
+    const dotEl = card.querySelector('.mini-dot');
+    if (dotEl && tg && tg.color && TASK_COLOR_HEX[tg.color]) {
+      dotEl.style.background = TASK_COLOR_HEX[tg.color];
+    }
+    const tagEl = card.querySelector('.mini-task-tag');
+    if (tagEl) {
+      if (tg && tg.title) {
+        if (tagEl.textContent !== tg.title) tagEl.textContent = tg.title;
+        tagEl.style.borderColor = (tg.color && TASK_COLOR_HEX[tg.color]) || 'rgba(255,255,255,0.16)';
+        tagEl.style.display = 'block';
+      } else {
+        tagEl.style.display = 'none';
+      }
+    }
     const titleEl = card.querySelector('.mini-title');
     if (titleEl) {
       let host = t.url || '';
       try { host = new URL(t.url).hostname || host; } catch {}
-      const nextLabel = t.title && t.title !== t.url ? t.title : host;
+      const nextLabel = (tg && tg.title && activeTasks.length >= 2) ? tg.title : (t.title && t.title !== t.url ? t.title : host);
       if (titleEl.textContent !== nextLabel) titleEl.textContent = nextLabel;
     }
     const thumb = thumbs.get(t.id);
@@ -841,7 +879,9 @@ function renderMultiTabUi() {
   const ordered = getOrderedStageTabs();
   if (ordered.length > 1) {
     btnWall.style.display = 'inline-flex';
-    btnWall.textContent = wallOpen ? '◻ 单窗' : '⊞ ' + ordered.length;
+    const parallelBusy = busyTabIds.length >= 2 && !state.aiPaused;
+    btnWall.textContent = wallOpen ? '◻ 单窗' : (parallelBusy ? '⚡ ⊞ ' + ordered.length : '⊞ ' + ordered.length);
+    btnWall.title = parallelBusy ? ('当前有 ' + busyTabIds.length + ' 个任务正在并行操作网页 · 点击平铺查看') : '切换多标签小窗平铺视图';
     btnWall.classList.toggle('active', wallOpen);
   } else {
     btnWall.style.display = 'none';
@@ -1057,6 +1097,8 @@ function connectWs() {
     } else if (m.type === 'tabs') {
       tabs = Array.isArray(m.tabs) ? m.tabs : [];
       if (Array.isArray(m.operatedTabIds)) operatedTabIds = m.operatedTabIds;
+      if (Array.isArray(m.busyTabIds)) busyTabIds = m.busyTabIds;
+      if (Array.isArray(m.activeTasks)) activeTasks = m.activeTasks;
       if (m.activeTabId !== undefined) state.activeTabId = m.activeTabId;
       renderMultiTabUi();
       updateEmptyState();
@@ -1068,6 +1110,8 @@ function connectWs() {
       const prevPaused = Boolean(state.aiPaused);
       state = m.state;
       if (Array.isArray(state.operatedTabIds)) operatedTabIds = state.operatedTabIds;
+      if (Array.isArray(state.busyTabIds)) busyTabIds = state.busyTabIds;
+      if (Array.isArray(state.activeTasks)) activeTasks = state.activeTasks;
       if (!state.pipOpen && !state.pipPinned && operatedTabIds.length === 0) {
         nativeCmd('close');
       }

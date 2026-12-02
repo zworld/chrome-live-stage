@@ -28,6 +28,15 @@ export interface ConnectedProfileSummary {
   active: boolean
 }
 
+export interface TaskStageSummary {
+  id: string
+  title: string
+  color: string
+  tabIds: string[]
+  busy: boolean
+  statusText: string
+}
+
 export interface StageState {
   connected: boolean
   connecting: boolean
@@ -52,6 +61,8 @@ export interface StageState {
   uiMode: UiMode
   activeTabId: string | null
   operatedTabIds: string[]
+  busyTabIds: string[]
+  activeTasks: TaskStageSummary[]
   activeUrl: string
   activeTitle: string
   viewportWidth: number
