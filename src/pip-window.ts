@@ -451,6 +451,46 @@ export function renderPipHtml(mcpPort: number, token = ''): string {
   }
   .toast.show { opacity: 1; }
   #ime { position: absolute; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; }
+
+  /* Collapsed Floating Icon Orb Mode (52x52) */
+  .orb-btn {
+    display: none;
+    position: relative;
+    width: 100%; height: 100%;
+    border-radius: 13px;
+    border: none;
+    background: radial-gradient(circle at 30% 25%, #1e293b, #0b0e14 75%);
+    color: #f8fafc;
+    cursor: pointer;
+    align-items: center; justify-content: center;
+    flex-direction: column;
+    gap: 1px;
+    transition: transform 0.14s ease, filter 0.14s ease;
+  }
+  .orb-btn:hover { filter: brightness(1.14); }
+  .orb-btn:active { transform: scale(0.95); }
+  .orb-glyph { font-size: 20px; line-height: 1; pointer-events: none; }
+  .orb-dot {
+    position: absolute; top: 5px; right: 5px;
+    width: 7px; height: 7px; border-radius: 50%;
+    background: #10b981; border: 1.5px solid #0b0e14;
+    pointer-events: none;
+  }
+  .pip-shell.ai-busy .orb-dot { background: #3b82f6; animation: pulse 1s infinite; }
+  .pip-shell.paused .orb-dot { background: #f59e0b; animation: pulse 1s infinite; }
+  .orb-count {
+    position: absolute; bottom: 3px; right: 4px;
+    min-width: 14px; height: 14px; padding: 0 3px;
+    border-radius: 999px;
+    background: rgba(59, 130, 246, 0.92); color: #fff;
+    font-size: 9px; font-weight: 700; line-height: 14px; text-align: center;
+    display: none; pointer-events: none;
+  }
+  .orb-count.show { display: inline-block; }
+  body.is-minimized .pip-shell { padding: 2.5px; border-radius: 16px; }
+  body.is-minimized .pip-inner { display: none; }
+  body.is-minimized .orb-btn { display: flex; }
+
   @keyframes glow {
     0% { background-position: 0% 50%; }
     50% { background-position: 100% 50%; }
@@ -461,6 +501,11 @@ export function renderPipHtml(mcpPort: number, token = ''): string {
 </head>
 <body>
 <div id="shell" class="pip-shell">
+  <button id="orbBtn" class="orb-btn" aria-label="展开 Chrome Live Stage 悬浮小窗" title="点击展开悬浮小窗 · 按住可拖动">
+    <span id="orbGlyph" class="orb-glyph">🌐</span>
+    <span class="orb-dot"></span>
+    <span id="orbCount" class="orb-count"></span>
+  </button>
   <div class="pip-inner">
     <div id="topBar" class="top-bar" title="按住此处拖动悬浮小窗，双击标题跳转真实 Chrome">
       <span class="grip" aria-hidden="true">⋮⋮</span>
@@ -469,6 +514,7 @@ export function renderPipHtml(mcpPort: number, token = ''): string {
       <span id="tabChip" class="tab-chip">Chrome Live Stage</span>
       <button id="btnWall" class="hbtn" aria-label="切换多标签小窗视图" title="切换多标签小窗平铺视图" style="display:none">⊞ 0</button>
       <button id="btnJumpTop" class="hbtn" aria-label="跳转到真实 Chrome 标签页" title="跳转到真实 Chrome 中正在操作的标签页" disabled>↗<span class="lbl-full"> 跳转</span></button>
+      <button id="btnMinimize" class="hbtn" aria-label="收缩成悬浮小图标" title="收缩成悬浮小图标按钮">−</button>
       <button id="btnExpand" class="hbtn" aria-label="放大或还原悬浮小窗" title="放大 / 还原小窗尺寸">⤢</button>
       <button id="btnClose" class="hbtn close-btn" aria-label="关闭悬浮小窗" title="关闭悬浮小窗（空闲时自动释放 Chrome 调试标记）">×</button>
     </div>
@@ -503,12 +549,16 @@ export function renderPipHtml(mcpPort: number, token = ''): string {
 let ws = null;
 let wsConnected = false;
 const shell = document.getElementById('shell');
+const orbBtn = document.getElementById('orbBtn');
+const orbGlyph = document.getElementById('orbGlyph');
+const orbCount = document.getElementById('orbCount');
 const topBar = document.getElementById('topBar');
 const hdrDot = document.getElementById('hdrDot');
 const profileBadge = document.getElementById('profileBadge');
 const tabChip = document.getElementById('tabChip');
 const btnWall = document.getElementById('btnWall');
 const btnJumpTop = document.getElementById('btnJumpTop');
+const btnMinimize = document.getElementById('btnMinimize');
 const btnExpand = document.getElementById('btnExpand');
 const btnClose = document.getElementById('btnClose');
 const toastEl = document.getElementById('toast');
@@ -557,12 +607,41 @@ let wsFailCount = 0;
 const WS_MAX_FAILS = 5;
 const textDecoder = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
 
+let hostVisible = true;
+let hostMinimized = false;
+let lastReportedActive = null;
+
+function reportHostVisibility() {
+  const active = Boolean(hostVisible && !hostMinimized);
+  if (wsConnected && active !== lastReportedActive) {
+    lastReportedActive = active;
+    send({ type: 'pipVisibility', active });
+  }
+}
+
 window.__onPipResize = (isExpanded) => {
   btnExpand.textContent = isExpanded ? '⤡' : '⤢';
   btnExpand.title = isExpanded ? '还原紧凑小窗尺寸' : '放大悬浮小窗';
-  measureStageArea();
-  layoutStageBox(true);
-  scheduleViewportReport();
+  if (!hostMinimized) {
+    measureStageArea();
+    layoutStageBox(true);
+    scheduleViewportReport();
+  }
+};
+
+window.__onPipHostState = (info) => {
+  if (!info || typeof info !== 'object') return;
+  if (typeof info.visible === 'boolean') hostVisible = info.visible;
+  if (typeof info.minimized === 'boolean') {
+    hostMinimized = info.minimized;
+    document.body.classList.toggle('is-minimized', hostMinimized);
+    if (!hostMinimized) {
+      measureStageArea();
+      layoutStageBox(true);
+      scheduleViewportReport();
+    }
+  }
+  reportHostVisibility();
 };
 
 function nativeCmd(cmd) {
@@ -952,8 +1031,12 @@ function connectWs() {
   ws.onopen = () => {
     wsConnected = true;
     wsFailCount = 0;
-    measureStageArea();
-    scheduleViewportReport();
+    lastReportedActive = null;
+    reportHostVisibility();
+    if (!hostMinimized) {
+      measureStageArea();
+      scheduleViewportReport();
+    }
   };
   ws.onmessage = (ev) => {
     if (typeof ev.data !== 'string') {
@@ -979,6 +1062,8 @@ function connectWs() {
       updateEmptyState();
     } else if (m.type === 'close') {
       nativeCmd('close');
+    } else if (m.type === 'expandFromIcon') {
+      nativeCmd('restoreFromIcon');
     } else if (m.type === 'state') {
       const prevPaused = Boolean(state.aiPaused);
       state = m.state;
@@ -1013,6 +1098,10 @@ function connectWs() {
       shell.classList.toggle('ai-busy', isBusy);
       shell.classList.toggle('paused', Boolean(state.aiPaused));
       hdrDot.className = 'hdr-dot' + (state.aiPaused ? ' paused' : isBusy ? ' busy' : '');
+      orbGlyph.textContent = state.humanRequestReason ? '✋' : isBusy ? '✦' : '🌐';
+      orbCount.textContent = operatedTabIds.length >= 2 ? String(operatedTabIds.length) : '';
+      orbCount.classList.toggle('show', operatedTabIds.length >= 2);
+      orbBtn.title = '点击展开悬浮小窗（拖拽可移动）' + (hasActive ? ' · ' + (state.activeTitle || 'Chrome') : '');
       const showPin = Boolean(hasActive && (typeof state.autoCloseCountdownSec === 'number' || state.pipPinned));
       btnPin.style.display = showPin ? 'inline-block' : 'none';
       btnPin.textContent = state.pipPinned ? '📌 已固定' : '📌 固定';
@@ -1103,7 +1192,36 @@ btnPin.onclick = (e) => {
   showToast(next ? '📌 已固定悬浮窗' : '已恢复完工自动收起');
 };
 btnJumpTop.onclick = (e) => { e.stopPropagation(); jumpToChrome(); };
+btnMinimize.onclick = (e) => { e.stopPropagation(); nativeCmd('minimizeToIcon'); };
 btnExpand.onclick = (e) => { e.stopPropagation(); nativeCmd('toggleExpand'); };
+
+// Collapsed Floating Icon Orb: click expands to normal mini-window; drag >= 6px moves the orb smoothly
+let orbDragStart = null;
+let orbDragged = false;
+orbBtn.addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  orbDragStart = { x: e.clientX, y: e.clientY };
+  orbDragged = false;
+});
+window.addEventListener('mousemove', (e) => {
+  if (!orbDragStart || orbDragged) return;
+  const dx = e.clientX - orbDragStart.x;
+  const dy = e.clientY - orbDragStart.y;
+  if (dx * dx + dy * dy >= 36) {
+    orbDragged = true;
+    orbDragStart = null;
+    nativeCmd('startDrag');
+  }
+});
+window.addEventListener('mouseup', () => {
+  if (orbDragStart && !orbDragged) {
+    orbDragStart = null;
+    nativeCmd('restoreFromIcon');
+  } else {
+    orbDragStart = null;
+    orbDragged = false;
+  }
+});
 btnClose.onclick = (e) => {
   e.stopPropagation();
   send({ type: 'pipUserClose' });

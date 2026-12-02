@@ -235,6 +235,11 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.ok(html.includes('focusForInput'))
     assert.ok(html.includes('WS_MAX_FAILS'))
     assert.ok(html.includes('renderEpoch'))
+    assert.ok(html.includes('btnMinimize'))
+    assert.ok(html.includes('minimizeToIcon'))
+    assert.ok(html.includes('restoreFromIcon'))
+    assert.ok(html.includes('__onPipHostState'))
+    assert.ok(html.includes('pipVisibility'))
 
     const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
     const packed = encodeBinaryPipFrame(

@@ -285,6 +285,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   let pendingHumanResolver: ((result: { resumedByUser: boolean; note?: string }) => void) | null = null
   const pipClients = new Set<SimpleWsClient>()
+  const pipClientActive = new Map<SimpleWsClient, boolean>()
+
+  function hasActivePipViewer(): boolean {
+    for (const c of pipClients) {
+      if (c.open && pipClientActive.get(c) !== false) return true
+    }
+    return false
+  }
 
   function broadcastPip(msg: unknown): void {
     if (pipClients.size === 0) return
@@ -2166,6 +2174,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         state.aiStatusText = `等待协助: ${reason}`
         if (!isTestEnv && pipManager.supported && !pipManager.isOpeningOrOpen) {
           void togglePipWindow(true, false).catch(() => {})
+        } else {
+          broadcastPip({ type: 'expandFromIcon' })
         }
         pushState()
         void syncChromeTabMarkers()
@@ -2221,6 +2231,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     onExtensionSocket: (ws) => extBridge.attachSocket(ws),
     onPipSocket: (ws) => {
       pipClients.add(ws)
+      pipClientActive.set(ws, true)
       if (!pipManager.isOpeningOrOpen && !state.pipOpen && !state.pipPinned && state.operatedTabIds.length === 0) {
         ws.sendJson({ type: 'close' })
       }
@@ -2266,7 +2277,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ws.onMessage(async (raw) => {
         try {
           const m = JSON.parse(raw) as Record<string, unknown>
-          if (m.type === 'viewport') {
+          if (m.type === 'pipVisibility') {
+            const active = Boolean(m.active)
+            pipClientActive.set(ws, active)
+            if (hasActivePipViewer()) {
+              if (cdp.isAttached && !cdp.isStreaming && state.operatedTabIds.length > 0) {
+                void cdp
+                  .startScreencast(state.streamPreset)
+                  .then(() => {
+                    state.streaming = cdp.isStreaming
+                    pushState()
+                  })
+                  .catch(() => {})
+              }
+            } else if (cdp.isStreaming) {
+              state.streaming = false
+              state.fps = 0
+              void cdp.stopScreencast().catch(() => {})
+            }
+          } else if (m.type === 'viewport') {
             const w = Number(m.width)
             const h = Number(m.height)
             const dpr = Number(m.dpr || 1)
@@ -2332,7 +2361,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       })
       ws.onClose(() => {
         pipClients.delete(ws)
-        if (pipClients.size === 0 && cdp.isStreaming) {
+        pipClientActive.delete(ws)
+        if (!hasActivePipViewer() && cdp.isStreaming) {
           state.streaming = false
           state.fps = 0
           void cdp.stopScreencast().catch(() => {})
