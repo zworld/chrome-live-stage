@@ -298,6 +298,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const taskStatusText = new Map<string, string>()
   const tabDiagnostics = new Map<string, { consoleLogs: ConsoleLogEntry[]; networkErrors: NetworkErrorEntry[] }>()
   const bgThumbTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const lastSyncedGroupSig = new Map<string, string>()
+  let markerSyncTimer: ReturnType<typeof setTimeout> | null = null
   let aiInFlightCount = 0
 
   try {
@@ -622,13 +624,56 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     )
   }
 
-  async function syncChromeTabMarkers(): Promise<void> {
+  async function syncChromeTabMarkers(options?: { force?: boolean; onlyBorderTabId?: string }): Promise<void> {
     if (state.operatedTabIds.length === 0) return
     const mode: 'active' | 'handoff' = state.humanRequestReason || state.aiPaused ? 'handoff' : 'active'
-    const taskGroups = buildActiveTaskSummaries()
-    if (taskGroups.length === 0) return
+
+    // Fast flicker-free path on document load: only re-paint the in-page viewport border on that tab without touching Chrome's Tab Group!
+    if (options?.onlyBorderTabId && state.operatedTabIds.includes(options.onlyBorderTabId)) {
+      const tid = options.onlyBorderTabId
+      if (state.cdpSource === 'extension' && extBridge.connected && extBridge.hasScripting) {
+        await extBridge.setTabMarkers([tid], mode).catch(() => {})
+      } else if (cdp.isTabAttached(tid)) {
+        await cdp.setTabVisualMarker(mode, tid).catch(() => {})
+      }
+      return
+    }
+
+    const rawGroups = buildActiveTaskSummaries()
+    if (rawGroups.length === 0) return
+
+    // Legacy extension (< v0.4.0) only supports 1 group per window: merge into a single call so parallel tasks never fight/flicker colors!
+    const taskGroups =
+      state.cdpSource === 'extension' && extBridge.connected && !extBridge.supportsMultiTab && rawGroups.length > 1
+        ? [
+            {
+              id: '__legacy_single__',
+              title: rawGroups[0].title,
+              color: rawGroups[0].color,
+              tabIds: [...state.operatedTabIds],
+              busy: rawGroups.some((g) => g.busy),
+              statusText: rawGroups[0].statusText
+            }
+          ]
+        : rawGroups
+
+    const activeKeys = new Set(taskGroups.map((g) => g.id))
+    for (const k of [...lastSyncedGroupSig.keys()]) {
+      if (!activeKeys.has(k)) lastSyncedGroupSig.delete(k)
+    }
+
+    const toSync = taskGroups.filter((tg) => {
+      const sig = `${mode}|${tg.title}|${tg.color}|${[...tg.tabIds].sort().join(',')}`
+      if (!options?.force && lastSyncedGroupSig.get(tg.id) === sig) {
+        return false
+      }
+      lastSyncedGroupSig.set(tg.id, sig)
+      return true
+    })
+
+    if (toSync.length === 0) return
     await Promise.allSettled(
-      taskGroups.map((tg) =>
+      toSync.map((tg) =>
         applyMarkersToTabs(tg.tabIds, mode, {
           title: tg.title,
           color: tg.color,
@@ -636,6 +681,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         })
       )
     )
+  }
+
+  function scheduleSyncChromeTabMarkers(delayMs = 150): void {
+    if (markerSyncTimer) clearTimeout(markerSyncTimer)
+    markerSyncTimer = setTimeout(() => {
+      markerSyncTimer = null
+      void syncChromeTabMarkers().catch(() => {})
+    }, delayMs)
   }
 
   function flushOperatedThumbnails(): void {
@@ -741,6 +794,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         sessionTask = null
         for (const timer of bgThumbTimers.values()) clearTimeout(timer)
         bgThumbTimers.clear()
+        if (markerSyncTimer) {
+          clearTimeout(markerSyncTimer)
+          markerSyncTimer = null
+        }
+        lastSyncedGroupSig.clear()
         if (toClear.length > 0) {
           await applyMarkersToTabs(toClear, 'clear')
         }
@@ -791,6 +849,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       bgThumbTimers.delete(tabId)
     }
     await applyMarkersToTabs([tabId], 'clear')
+    lastSyncedGroupSig.clear()
     cdp.detachTab(tabId)
     state.operatedTabIds = state.operatedTabIds.filter((id) => id !== tabId)
     tabFrames.delete(tabId)
@@ -1040,12 +1099,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       void refreshTabs()
       if (state.operatedTabIds.length > 0) {
-        setTimeout(() => void syncChromeTabMarkers(), 350)
+        scheduleSyncChromeTabMarkers(280)
       }
     },
     onPageLoaded: (tabId) => {
       if (state.operatedTabIds.length > 0) {
-        void syncChromeTabMarkers()
+        if (tabId) {
+          void syncChromeTabMarkers({ onlyBorderTabId: tabId })
+        }
+        scheduleSyncChromeTabMarkers(220)
       }
       if (tabId && tabId !== state.activeTabId) {
         scheduleBgThumbCapture(tabId)
@@ -1247,6 +1309,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       taskStatusText.clear()
       tabInFlightCount.clear()
       tabDiagnostics.clear()
+      lastSyncedGroupSig.clear()
     } else {
       extBridge.selectClient(target.connId)
     }
@@ -1852,7 +1915,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       } else {
         markOperatedTab(resolvedId, false)
         if (options?.taskKey || options?.taskLabel) {
-          void syncChromeTabMarkers().catch(() => {})
+          scheduleSyncChromeTabMarkers(120)
         }
       }
     } else if (options?.taskKey && state.operatedTabIds.length > 0) {

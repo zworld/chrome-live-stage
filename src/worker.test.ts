@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
-import { CdpPageClient, stripOrcaTitlePrefix } from './cdp-client'
+import { buildTabMarkerExpression, CdpPageClient, stripOrcaTitlePrefix } from './cdp-client'
 import {
   isAutoProfileQuery,
   matchChromeProfile,
@@ -206,11 +206,15 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
     assert.equal(bridge.connected, false)
   })
 
-  test('stripOrcaTitlePrefix cleanly removes AI and handoff markers', () => {
+  test('stripOrcaTitlePrefix cleanly removes AI and handoff markers and buildTabMarkerExpression is flicker-free', () => {
     assert.equal(stripOrcaTitlePrefix('✦ [Orca] Google'), 'Google')
     assert.equal(stripOrcaTitlePrefix('✋ [Orca] 百度一下'), '百度一下')
     assert.equal(stripOrcaTitlePrefix('✦ [Orca] ✦ [Orca] GitHub'), 'GitHub')
     assert.equal(stripOrcaTitlePrefix('普通标题'), '普通标题')
+
+    const activeExpr = buildTabMarkerExpression('active')
+    assert.ok(!activeExpr.includes('new MutationObserver'), 'must not attach title MutationObserver that causes SPA title flicker')
+    assert.ok(activeExpr.includes('w.__orcaMarkerMode === MODE && frame'), 'must short-circuit idempotently when already painted')
   })
 
   test('renderPipHtml embeds native drag, binary canvas, profile badge, takeover shortcuts, and self-heal close', () => {

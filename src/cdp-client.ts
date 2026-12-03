@@ -225,36 +225,21 @@ export function buildTabMarkerExpression(mode: 'active' | 'handoff' | 'clear'): 
       try { w.__orcaTitleObs.disconnect(); } catch {}
       w.__orcaTitleObs = null;
     }
+    const clean = strip(document.title);
+    if (document.title !== clean) document.title = clean;
 
     if (MODE === 'clear') {
-      const clean = strip(document.title);
-      if (document.title !== clean) document.title = clean;
       const el = document.getElementById(FRAME_ID);
       if (el) el.remove();
       w.__orcaMarkerMode = null;
       return true;
     }
 
-    const prefix = MODE === 'handoff' ? '✋ [Orca] ' : '✦ [Orca] ';
-    w.__orcaMarkerMode = MODE;
-    const applyTitle = () => {
-      const cur = document.title || '';
-      const clean = strip(cur);
-      const want = prefix + (clean || location.hostname || 'Tab');
-      if (cur !== want) document.title = want;
-    };
-    applyTitle();
-
-    const titleNode = document.querySelector('title') || document.head;
-    if (titleNode && typeof MutationObserver !== 'undefined') {
-      const obs = new MutationObserver(() => {
-        if (w.__orcaMarkerMode) applyTitle();
-      });
-      obs.observe(titleNode, { subtree: true, childList: true, characterData: true });
-      w.__orcaTitleObs = obs;
-    }
-
     let frame = document.getElementById(FRAME_ID);
+    if (w.__orcaMarkerMode === MODE && frame) {
+      return true;
+    }
+    w.__orcaMarkerMode = MODE;
     if (!frame && document.documentElement) {
       frame = document.createElement('div');
       frame.id = FRAME_ID;

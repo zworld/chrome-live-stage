@@ -410,7 +410,7 @@ async function sendHello(transport) {
     profile,
     windows,
     browserVersion: `Chrome (主浏览器扩展 · ${navigator.userAgent.match(/Chrome\/[\d.]+/)?.[0] || 'MV3'})`,
-    extVersion: chrome.runtime.getManifest?.()?.version || '0.4.1',
+    extVersion: chrome.runtime.getManifest?.()?.version || '0.4.2',
     capabilities: {
       scripting: Boolean(chrome.scripting && chrome.scripting.executeScript),
       tabGroups: Boolean(chrome.tabs.group && chrome.tabGroups),
@@ -695,17 +695,21 @@ async function applyTabGroupInternal(tabIds, mode, groupMeta) {
         }
       }
       if (!byWin.has(t.windowId)) byWin.set(t.windowId, []);
-      byWin.get(t.windowId).push(id);
+      byWin.get(t.windowId).push({ id, groupId: typeof t.groupId === 'number' ? t.groupId : -1 });
     }
-    for (const [winId, winTabIds] of byWin) {
+    let stateDirty = false;
+    for (const [winId, winTabs] of byWin) {
+      const winTabIds = winTabs.map((x) => x.id);
       const winKey = `${winId}::${rawGroupKey}`;
       let groupId = orcaGroupByKey.get(winKey);
+      let existingGroupObj = null;
       if (typeof groupId === 'number') {
-        const stillExists = await chrome.tabGroups.get(groupId).catch(() => null);
-        if (!stillExists) {
+        existingGroupObj = await chrome.tabGroups.get(groupId).catch(() => null);
+        if (!existingGroupObj) {
           orcaGroupByKey.delete(winKey);
           orcaOwnedGroupIds.delete(groupId);
           groupId = undefined;
+          stateDirty = true;
         }
       }
       // Recover matching group for this specific task after SW restart without stealing another parallel task's group!
@@ -720,29 +724,58 @@ async function applyTabGroupInternal(tabIds, mode, groupMeta) {
         );
         if (reusable && typeof reusable.id === 'number') {
           groupId = reusable.id;
+          existingGroupObj = reusable;
         }
       }
-      const resolvedGroupId =
-        typeof groupId === 'number'
-          ? await chrome.tabs.group({ groupId, tabIds: winTabIds }).catch(() => null)
-          : await chrome.tabs.group({ tabIds: winTabIds }).catch(() => null);
-      if (typeof resolvedGroupId === 'number') {
-        orcaGroupByKey.set(winKey, resolvedGroupId);
-        orcaOwnedGroupIds.add(resolvedGroupId);
-        for (const id of winTabIds) {
-          groupedByOrcaTabs.add(id);
-          tabGroupKeyByTab.set(id, winKey);
+      // Flicker-free idempotency: ONLY call chrome.tabs.group for tabs NOT already inside groupId!
+      let resolvedGroupId = typeof groupId === 'number' ? groupId : null;
+      if (typeof groupId === 'number') {
+        const needAdd = winTabs.filter((x) => x.groupId !== groupId).map((x) => x.id);
+        if (needAdd.length > 0) {
+          resolvedGroupId = await chrome.tabs.group({ groupId, tabIds: needAdd }).catch(() => null);
+          stateDirty = true;
         }
-        await chrome.tabGroups
-          .update(resolvedGroupId, {
-            title: desiredTitle,
-            color: desiredColor
-          })
-          .catch(() => {});
+      } else {
+        resolvedGroupId = await chrome.tabs.group({ tabIds: winTabIds }).catch(() => null);
+        stateDirty = true;
+      }
+      if (typeof resolvedGroupId === 'number') {
+        if (orcaGroupByKey.get(winKey) !== resolvedGroupId) {
+          orcaGroupByKey.set(winKey, resolvedGroupId);
+          stateDirty = true;
+        }
+        if (!orcaOwnedGroupIds.has(resolvedGroupId)) {
+          orcaOwnedGroupIds.add(resolvedGroupId);
+          stateDirty = true;
+        }
+        for (const id of winTabIds) {
+          if (!groupedByOrcaTabs.has(id)) {
+            groupedByOrcaTabs.add(id);
+            stateDirty = true;
+          }
+          if (tabGroupKeyByTab.get(id) !== winKey) {
+            tabGroupKeyByTab.set(id, winKey);
+            stateDirty = true;
+          }
+        }
+        // Flicker-free idempotency: ONLY call chrome.tabGroups.update when title or color actually changed!
+        const alreadyMatches =
+          existingGroupObj &&
+          existingGroupObj.id === resolvedGroupId &&
+          existingGroupObj.title === desiredTitle &&
+          existingGroupObj.color === desiredColor;
+        if (!alreadyMatches) {
+          await chrome.tabGroups
+            .update(resolvedGroupId, {
+              title: desiredTitle,
+              color: desiredColor
+            })
+            .catch(() => {});
+        }
       }
     }
     pruneUnusedOrcaGroups();
-    persistSessionState();
+    if (stateDirty) persistSessionState();
   }
   return { ok: true, mode };
 }
@@ -761,36 +794,26 @@ async function applyTabMarkerInternal(tabIds, mode) {
           const FRAME_ID = '__orca_ai_stage_frame__';
           const w = window;
           const strip = (s) => String(s || '').replace(PREFIX_RE, '');
+          // Always disconnect any legacy title MutationObserver and clean legacy title prefix (Tab Group pill identifies the task without title flicker!)
           if (w.__orcaTitleObs) {
             try { w.__orcaTitleObs.disconnect(); } catch {}
             w.__orcaTitleObs = null;
           }
+          const cleanTitle = strip(document.title);
+          if (document.title !== cleanTitle) document.title = cleanTitle;
+
           if (MODE === 'clear') {
-            const clean = strip(document.title);
-            if (document.title !== clean) document.title = clean;
             const el = document.getElementById(FRAME_ID);
             if (el) el.remove();
             w.__orcaMarkerMode = null;
             return;
           }
-          const prefix = MODE === 'handoff' ? '✋ [Orca] ' : '✦ [Orca] ';
-          w.__orcaMarkerMode = MODE;
-          const applyTitle = () => {
-            const cur = document.title || '';
-            const clean = strip(cur);
-            const want = prefix + (clean || location.hostname || 'Tab');
-            if (cur !== want) document.title = want;
-          };
-          applyTitle();
-          const titleNode = document.querySelector('title') || document.head;
-          if (titleNode && typeof MutationObserver !== 'undefined') {
-            const obs = new MutationObserver(() => {
-              if (w.__orcaMarkerMode) applyTitle();
-            });
-            obs.observe(titleNode, { subtree: true, childList: true, characterData: true });
-            w.__orcaTitleObs = obs;
-          }
+          // Idempotent fast-path: zero DOM churn when border is already painted in the requested mode!
           let frame = document.getElementById(FRAME_ID);
+          if (w.__orcaMarkerMode === MODE && frame) {
+            return;
+          }
+          w.__orcaMarkerMode = MODE;
           if (!frame && document.documentElement) {
             frame = document.createElement('div');
             frame.id = FRAME_ID;
@@ -1077,7 +1100,7 @@ chrome.runtime.onMessage.addListener((req, _sender, sendResponse) => {
       attachedTabId: lastAttachedTabId,
       attachedTabIds: [...attachedTabIds],
       lastStatus,
-      extVersion: chrome.runtime.getManifest?.()?.version || '0.4.1',
+      extVersion: chrome.runtime.getManifest?.()?.version || '0.4.2',
       profileEmail: cachedProfile.email || '',
       customProfileLabel
     });
