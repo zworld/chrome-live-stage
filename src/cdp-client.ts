@@ -1376,8 +1376,25 @@ export class CdpPageClient {
   }
 
   async captureScreenshotPng(tabId?: string | null): Promise<string> {
-    const res = (await this.sendForTab(tabId, 'Page.captureScreenshot', { format: 'png' })) as { data: string }
-    return res.data
+    try {
+      const res = (await this.sendForTab(tabId, 'Page.captureScreenshot', { format: 'png' }, 10_000)) as { data: string }
+      return res.data
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (!/超时|timeout/i.test(msg)) throw err
+      // Fallback for occluded / lock-screen macOS compositor: retry fast surface capture once
+      try {
+        const res = (await this.sendForTab(
+          tabId,
+          'Page.captureScreenshot',
+          { format: 'png', fromSurface: true, optimizeForSpeed: true },
+          6000
+        )) as { data: string }
+        return res.data
+      } catch {
+        throw new Error('页面截屏超时（锁屏状态下 Chrome 图形合成器可能暂停出帧；页面 DOM 操作不受影响，可改用 chrome_snapshot 或 chrome_eval）')
+      }
+    }
   }
 
   private rejectPendingMap(map: Map<number, PendingCall>, err: Error): void {

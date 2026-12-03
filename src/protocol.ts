@@ -21,6 +21,7 @@ export interface ConnectedProfileSummary {
   profileName: string
   email: string
   extVersion: string
+  transport?: 'native' | 'websocket'
   needsRefresh: boolean
   hasFocusedWindow: boolean
   lastFocusedAt: number
@@ -44,6 +45,9 @@ export interface StageState {
   cdpSource: 'extension' | 'port' | 'active-port' | 'launched' | null
   extensionConnected: boolean
   extensionNeedsRefresh: boolean
+  extensionTransport: 'native' | 'websocket' | null
+  nativeHostInstalled: boolean
+  screenLocked: boolean
   expectedExtVersion: string
   extensionPath: string
   browserVersion: string | null

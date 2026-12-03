@@ -28,7 +28,9 @@ export interface ExtensionClientInfo {
   hasScripting: boolean
   supportsMultiProfile: boolean
   supportsMultiTab: boolean
+  supportsNativeHost: boolean
   supportsSyncTabUi: boolean
+  transport: 'native' | 'websocket'
   needsRefresh: boolean
   email: string
   gaiaId: string
@@ -117,7 +119,9 @@ function toPublicInfo(c: InternalClient, expectedExtVersion?: string): Extension
     hasScripting: c.hasScripting,
     supportsMultiProfile: c.supportsMultiProfile,
     supportsMultiTab: c.supportsMultiTab,
+    supportsNativeHost: c.supportsNativeHost,
     supportsSyncTabUi: c.supportsSyncTabUi,
+    transport: c.transport,
     needsRefresh,
     email: c.email,
     gaiaId: c.gaiaId,
@@ -243,6 +247,7 @@ export class ChromeExtensionBridge {
       profileName: c.profileName || c.customLabel || c.profileDir || c.email || '未命名资料',
       email: c.email,
       extVersion: c.extVersion,
+      transport: c.transport,
       needsRefresh: computeClientNeedsRefresh(c, expected),
       hasFocusedWindow: c.hasFocusedWindow,
       lastFocusedAt: c.lastFocusedAt,
@@ -543,7 +548,9 @@ export class ChromeExtensionBridge {
       hasScripting: false,
       supportsMultiProfile: false,
       supportsMultiTab: false,
+      supportsNativeHost: false,
       supportsSyncTabUi: false,
+      transport: 'websocket',
       needsRefresh: false,
       email: '',
       gaiaId: '',
@@ -587,7 +594,9 @@ export class ChromeExtensionBridge {
         client.hasScripting = Boolean(caps?.scripting)
         client.supportsMultiProfile = Boolean(caps?.multiProfile)
         client.supportsMultiTab = Boolean(caps?.multiTab)
+        client.supportsNativeHost = Boolean(caps?.nativeHost)
         client.supportsSyncTabUi = Boolean(caps?.syncTabUi)
+        client.transport = msg.transport === 'native' || Boolean(caps?.nativeHost) ? 'native' : 'websocket'
         client.needsRefresh = computeClientNeedsRefresh(client, this.callbacks.expectedExtVersion)
         client.tabs = Array.isArray(msg.tabs) ? (msg.tabs as ChromeTabInfo[]) : []
         this.applyWindowsMetadata(client, msg.windows)

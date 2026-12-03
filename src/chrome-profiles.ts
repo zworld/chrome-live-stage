@@ -330,6 +330,40 @@ export function formatProfileLabel(profile: Pick<ChromeProfileInfo, 'displayName
   return parts.join(' ')
 }
 
+let screenLockCache: { locked: boolean; at: number } | null = null
+let screenLockInFlight: Promise<boolean> | null = null
+const SCREEN_LOCK_CACHE_TTL_MS = 1500
+
+export function parseMacScreenLockedFromIoreg(stdout: string): boolean {
+  return /"IOConsoleLocked"\s*=\s*Yes/i.test(stdout) || /"CGSSessionScreenIsLocked"\s*=\s*Yes/i.test(stdout)
+}
+
+export async function detectMacScreenLocked(options?: { force?: boolean }): Promise<boolean> {
+  if (process.platform !== 'darwin') return false
+  if (process.env.NODE_TEST_CONTEXT || process.env.ORCA_PLUGIN_TEST) return false
+  const now = Date.now()
+  if (!options?.force && screenLockCache && now - screenLockCache.at < SCREEN_LOCK_CACHE_TTL_MS) {
+    return screenLockCache.locked
+  }
+  if (screenLockInFlight) return await screenLockInFlight
+
+  screenLockInFlight = (async () => {
+    try {
+      const { stdout } = await execFileAsync('ioreg', ['-n', 'Root', '-d1'], { timeout: 1000 })
+      const locked = parseMacScreenLockedFromIoreg(stdout)
+      screenLockCache = { locked, at: Date.now() }
+      return locked
+    } catch {
+      screenLockCache = { locked: false, at: Date.now() }
+      return false
+    } finally {
+      screenLockInFlight = null
+    }
+  })()
+
+  return await screenLockInFlight
+}
+
 let frontWindowCache: { value: FrontmostChromeWindow | null; at: number } | null = null
 let frontWindowInFlight: Promise<FrontmostChromeWindow | null> | null = null
 const FRONT_WINDOW_CACHE_TTL_MS = 1000
@@ -341,6 +375,8 @@ export async function detectFrontmostChromeWindow(options?: {
   if (options?.skip) return null
   if (process.platform !== 'darwin') return null
   if (process.env.NODE_TEST_CONTEXT || process.env.ORCA_PLUGIN_TEST) return null
+  // Never call osascript / WindowServer while macOS screen is locked (remote headless operation).
+  if (await detectMacScreenLocked()) return null
 
   const now = Date.now()
   if (!options?.force && frontWindowCache && now - frontWindowCache.at < FRONT_WINDOW_CACHE_TTL_MS) {

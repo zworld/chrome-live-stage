@@ -1,10 +1,15 @@
-// Chrome Live Stage MV3 Bridge — Zero-restart multi-profile & multi-tab parallel Chrome connection for Orca (v0.4.0).
+// Chrome Live Stage MV3 Bridge — Zero-restart multi-profile, multi-tab parallel & lock-screen Native Messaging bridge for Orca (v0.4.1).
 const DEFAULT_PORT = 19222;
+const NATIVE_HOST_NAME = 'com.orca.chrome_live_stage';
 const WS_KEEPALIVE_MS = 20_000;
 const RECONNECT_BACKOFF_MS = [1000, 2000, 5000, 15000, 30000];
+const NATIVE_RETRY_BACKOFF_MS = [5000, 10000, 20000, 30000];
 const SESSION_KEY = 'orcaBridgeSessionV2';
 
 let ws = null;
+let nativePort = null;
+let nativeWsReady = false;
+let activeTransport = null; // 'native' | 'websocket' | null
 let bridgePort = DEFAULT_PORT;
 const attachedTabIds = new Set();
 let lastAttachedTabId = null;
@@ -19,6 +24,8 @@ let lastFocusedAt = 0;
 let lastActiveAt = 0;
 let reconnectAttempt = 0;
 let reconnectTimer = null;
+let nativeRetryAttempt = 0;
+let nativeRetryTimer = null;
 let wsPingTimer = null;
 const orcaGroupByKey = new Map();
 const tabGroupKeyByTab = new Map();
@@ -262,6 +269,7 @@ function startWsPing() {
 }
 
 function scheduleReconnect() {
+  if (nativePort) return;
   if (reconnectTimer) return;
   const idx = Math.min(reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1);
   const base = RECONNECT_BACKOFF_MS[idx];
@@ -269,8 +277,39 @@ function scheduleReconnect() {
   reconnectAttempt += 1;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    connect();
+    if (!nativePort) connectWsFallback();
   }, base + jitter);
+}
+
+function scheduleNativeRetry() {
+  if (nativePort || nativeRetryTimer) return;
+  const idx = Math.min(nativeRetryAttempt, NATIVE_RETRY_BACKOFF_MS.length - 1);
+  const delay = NATIVE_RETRY_BACKOFF_MS[idx];
+  nativeRetryAttempt += 1;
+  nativeRetryTimer = setTimeout(() => {
+    nativeRetryTimer = null;
+    connectNativeHost();
+  }, delay);
+}
+
+function closeFallbackWs() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  stopWsPing();
+  if (ws) {
+    const old = ws;
+    ws = null;
+    try {
+      old.onclose = null;
+      old.onerror = null;
+      old.onmessage = null;
+      old.close();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function ensureConnected(immediate = false) {
@@ -279,9 +318,22 @@ function ensureConnected(immediate = false) {
     reconnectTimer = null;
     reconnectAttempt = 0;
   }
-  if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
-    connect();
+  if (immediate && nativeRetryTimer) {
+    clearTimeout(nativeRetryTimer);
+    nativeRetryTimer = null;
+    nativeRetryAttempt = 0;
   }
+  if (nativePort) {
+    if (!nativeWsReady) {
+      try {
+        nativePort.postMessage({ type: 'host_config', port: bridgePort, extId: chrome.runtime?.id || '' });
+      } catch {
+        // onDisconnect will handle fallback
+      }
+    }
+    return;
+  }
+  connectNativeHost();
 }
 
 (async () => {
@@ -295,7 +347,7 @@ function ensureConnected(immediate = false) {
       extClientId = makeClientId();
       chrome.storage.local.set({ extClientId }).catch?.(() => {});
     }
-    connect();
+    connectNativeHost();
   });
 })();
 
@@ -303,11 +355,19 @@ chrome.runtime.onStartup?.addListener(() => {
   ensureConnected(true);
 });
 
-// Chrome MV3 enforces >= 0.5 min (30s) alarm period; used as fallback wakeup if WS closes.
+// Chrome MV3 enforces >= 0.5 min (30s) alarm period; keeps Native Host / fallback WS resilient.
 chrome.alarms.create('orca-bridge-keepalive', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === 'orca-bridge-keepalive' && (!ws || ws.readyState !== WebSocket.OPEN)) {
-    connect();
+  if (alarm.name === 'orca-bridge-keepalive') {
+    if (!nativePort) {
+      connectNativeHost();
+    } else if (!nativeWsReady) {
+      try {
+        nativePort.postMessage({ type: 'host_config', port: bridgePort, extId: chrome.runtime?.id || '' });
+      } catch {
+        // ignore
+      }
+    }
   }
 });
 
@@ -317,12 +377,124 @@ function setBadge(ok) {
 }
 
 function sendMsg(msg) {
+  if (nativePort && nativeWsReady) {
+    try {
+      nativePort.postMessage(msg);
+      return;
+    } catch {
+      // fall through
+    }
+  }
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
   }
 }
 
-function connect() {
+async function sendHello(transport) {
+  const [clientId, profile, windows, tabs] = await Promise.all([
+    ensureClientId(),
+    getProfileIdentity(),
+    getWindowFocusSnapshot(),
+    listNormalTabs()
+  ]);
+  const tag = profile.customLabel || profile.email;
+  const modeLabel = transport === 'native' ? '常驻守护' : 'WS';
+  lastStatus = tag
+    ? `已连接 Orca (:${bridgePort} · ${modeLabel} · ${tag})`
+    : `已连接 Orca (:${bridgePort} · ${modeLabel})`;
+  setBadge(true);
+  sendMsg({
+    type: 'hello',
+    transport,
+    clientId,
+    profile,
+    windows,
+    browserVersion: `Chrome (主浏览器扩展 · ${navigator.userAgent.match(/Chrome\/[\d.]+/)?.[0] || 'MV3'})`,
+    extVersion: chrome.runtime.getManifest?.()?.version || '0.4.1',
+    capabilities: {
+      scripting: Boolean(chrome.scripting && chrome.scripting.executeScript),
+      tabGroups: Boolean(chrome.tabs.group && chrome.tabGroups),
+      multiProfile: true,
+      multiTab: true,
+      nativeHost: transport === 'native',
+      identity: Boolean(chrome.identity && chrome.identity.getProfileUserInfo),
+      syncTabUi: true
+    },
+    tabs
+  });
+}
+
+function connectNativeHost() {
+  if (nativePort) return;
+  if (!chrome.runtime || typeof chrome.runtime.connectNative !== 'function') {
+    connectWsFallback();
+    return;
+  }
+  let port;
+  try {
+    port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+  } catch {
+    connectWsFallback();
+    scheduleNativeRetry();
+    return;
+  }
+
+  nativePort = port;
+  nativeWsReady = false;
+
+  port.onMessage.addListener(async (msg) => {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'host_ws_open') {
+      closeFallbackWs();
+      nativeWsReady = true;
+      connected = true;
+      activeTransport = 'native';
+      nativeRetryAttempt = 0;
+      if (nativeRetryTimer) {
+        clearTimeout(nativeRetryTimer);
+        nativeRetryTimer = null;
+      }
+      await sendHello('native');
+      return;
+    }
+    if (msg.type === 'host_ws_closed') {
+      nativeWsReady = false;
+      connected = false;
+      setBadge(false);
+      lastStatus = 'Native 常驻守护等待 Orca 重连…';
+      return;
+    }
+    if (msg.type === 'pong') return;
+    await handleRequest(msg);
+  });
+
+  port.onDisconnect.addListener(() => {
+    const errMsg = chrome.runtime?.lastError?.message || '';
+    if (nativePort === port) {
+      nativePort = null;
+      nativeWsReady = false;
+      if (activeTransport === 'native') {
+        connected = false;
+        activeTransport = null;
+        setBadge(false);
+      }
+      if (errMsg) {
+        lastStatus = `Native 守护未就绪，已自动回退 WS (${errMsg.slice(0, 48)})`;
+      }
+      connectWsFallback();
+      scheduleNativeRetry();
+    }
+  });
+
+  try {
+    port.postMessage({ type: 'host_config', port: bridgePort, extId: chrome.runtime?.id || '' });
+  } catch {
+    // onDisconnect handles fallback
+  }
+}
+
+function connectWsFallback() {
+  if (nativePort && nativeWsReady) return;
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   try {
     ws = new WebSocket(`ws://127.0.0.1:${bridgePort}/ext`);
@@ -333,39 +505,19 @@ function connect() {
   }
 
   ws.onopen = async () => {
+    if (nativePort && nativeWsReady) {
+      closeFallbackWs();
+      return;
+    }
     connected = true;
+    activeTransport = 'websocket';
     reconnectAttempt = 0;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
     startWsPing();
-    const [clientId, profile, windows, tabs] = await Promise.all([
-      ensureClientId(),
-      getProfileIdentity(),
-      getWindowFocusSnapshot(),
-      listNormalTabs()
-    ]);
-    const tag = profile.customLabel || profile.email;
-    lastStatus = tag ? `已连接 Orca (:${bridgePort} · ${tag})` : `已连接 Orca (:${bridgePort})`;
-    setBadge(true);
-    sendMsg({
-      type: 'hello',
-      clientId,
-      profile,
-      windows,
-      browserVersion: `Chrome (主浏览器扩展 · ${navigator.userAgent.match(/Chrome\/[\d.]+/)?.[0] || 'MV3'})`,
-      extVersion: chrome.runtime.getManifest?.()?.version || '0.4.0',
-      capabilities: {
-        scripting: Boolean(chrome.scripting && chrome.scripting.executeScript),
-        tabGroups: Boolean(chrome.tabs.group && chrome.tabGroups),
-        multiProfile: true,
-        multiTab: true,
-        identity: Boolean(chrome.identity && chrome.identity.getProfileUserInfo),
-        syncTabUi: true
-      },
-      tabs
-    });
+    await sendHello('websocket');
   };
 
   ws.onmessage = async (ev) => {
@@ -380,12 +532,15 @@ function connect() {
   };
 
   ws.onclose = () => {
-    connected = false;
+    if (activeTransport === 'websocket') {
+      connected = false;
+      activeTransport = null;
+      setBadge(false);
+      lastStatus = '未连接到 Orca（请确认 Orca 已启用 Chrome Live Stage）';
+    }
     ws = null;
     stopWsPing();
-    lastStatus = '未连接到 Orca（请确认 Orca 已启用 Chrome Live Stage）';
-    setBadge(false);
-    scheduleReconnect();
+    if (!nativePort) scheduleReconnect();
   };
 
   ws.onerror = () => {
@@ -917,11 +1072,12 @@ chrome.runtime.onMessage.addListener((req, _sender, sendResponse) => {
     ensureConnected(true);
     sendResponse({
       connected,
+      transport: activeTransport,
       bridgePort,
       attachedTabId: lastAttachedTabId,
       attachedTabIds: [...attachedTabIds],
       lastStatus,
-      extVersion: chrome.runtime.getManifest?.()?.version || '0.4.0',
+      extVersion: chrome.runtime.getManifest?.()?.version || '0.4.1',
       profileEmail: cachedProfile.email || '',
       customProfileLabel
     });
@@ -942,8 +1098,18 @@ chrome.runtime.onMessage.addListener((req, _sender, sendResponse) => {
       chrome.storage.local.set({ bridgePort });
     }
     reconnectAttempt = 0;
-    if (ws) ws.close();
-    connect();
+    nativeRetryAttempt = 0;
+    if (nativePort) {
+      try {
+        nativePort.postMessage({ type: 'host_reconnect', port: bridgePort, extId: chrome.runtime?.id || '' });
+      } catch {
+        nativePort = null;
+        connectNativeHost();
+      }
+    } else {
+      closeFallbackWs();
+      connectNativeHost();
+    }
     sendResponse({ ok: true });
     return true;
   }

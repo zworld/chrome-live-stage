@@ -1,18 +1,22 @@
+import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import { CdpPageClient, stripOrcaTitlePrefix } from './cdp-client'
 import {
   isAutoProfileQuery,
   matchChromeProfile,
+  parseMacScreenLockedFromIoreg,
   readLocalChromeProfiles,
   type ChromeProfileInfo
 } from './chrome-profiles'
 import { ChromeExtensionBridge } from './extension-bridge'
 import { LocalMcpBridge } from './mcp-server'
+import { ensureNativeMessagingHostInstalled, NATIVE_HOST_NAME } from './native-host'
 import { encodeBinaryPipFrame, MacOsPipManager, renderPipHtml } from './pip-window'
 import * as worker from './worker'
 import type { SimpleWsClient } from './ws-server'
@@ -1046,6 +1050,194 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
       if (toolName !== 'chrome_new_tab') {
         assert.ok(Boolean(props.tabId), `${toolName} should accept tabId`)
       }
+    }
+  })
+
+  test('parseMacScreenLockedFromIoreg and ensureNativeMessagingHostInstalled register lock-screen Native Messaging host', () => {
+    assert.equal(parseMacScreenLockedFromIoreg('  "IOConsoleLocked" = Yes\n'), true)
+    assert.equal(parseMacScreenLockedFromIoreg('  "IOConsoleLocked" = No\n'), false)
+    assert.equal(parseMacScreenLockedFromIoreg('  "CGSSessionScreenIsLocked" = Yes\n'), true)
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-native-host-test-'))
+    const userDataDir = path.join(tmpRoot, 'ChromeUserData')
+    const nativeDir = path.join(tmpRoot, 'NativeMessagingHosts')
+    const launcherDir = path.join(tmpRoot, 'launcher')
+    const extPath = '/Users/bytedance/Documents/chrome-live-stage/chrome-extension'
+    const hostScriptPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../native/native-host/bridge-host.mjs'
+    )
+    try {
+      fs.mkdirSync(path.join(userDataDir, 'Default'), { recursive: true })
+      fs.writeFileSync(
+        path.join(userDataDir, 'Local State'),
+        JSON.stringify({ profile: { info_cache: { Default: { name: 'Default' } } } })
+      )
+      fs.writeFileSync(
+        path.join(userDataDir, 'Default', 'Secure Preferences'),
+        JSON.stringify({
+          extensions: {
+            settings: {
+              opbmkefpbpbljkadlhpagkmfgfgfcjfe: {
+                path: extPath,
+                state: 1,
+                manifest: { name: 'Chrome Live Stage Bridge (for Orca)' }
+              }
+            }
+          }
+        })
+      )
+
+      const res = ensureNativeMessagingHostInstalled({
+        extensionPath: extPath,
+        hostScriptPath,
+        launcherDir,
+        nativeHostDirs: [nativeDir],
+        userDataDir
+      })
+      assert.equal(res.installed, true)
+      assert.equal(res.hostName, NATIVE_HOST_NAME)
+      assert.ok(res.launcherPath && fs.existsSync(res.launcherPath))
+      assert.deepEqual(res.allowedOrigins, ['chrome-extension://opbmkefpbpbljkadlhpagkmfgfgfcjfe/'])
+      const manifest = JSON.parse(fs.readFileSync(path.join(nativeDir, `${NATIVE_HOST_NAME}.json`), 'utf8')) as {
+        name: string
+        type: string
+        path: string
+        allowed_origins: string[]
+      }
+      assert.equal(manifest.name, NATIVE_HOST_NAME)
+      assert.equal(manifest.type, 'stdio')
+      assert.equal(manifest.path, res.launcherPath)
+      assert.deepEqual(manifest.allowed_origins, ['chrome-extension://opbmkefpbpbljkadlhpagkmfgfgfcjfe/'])
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('bridge-host.mjs bridges Native Messaging stdio <-> /ext WebSocket with RPC and auto-reconnect on restart', async () => {
+    const testPort = 29463
+    const hostScriptPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../native/native-host/bridge-host.mjs'
+    )
+    const extId = 'opbmkefpbpbljkadlhpagkmfgfgfcjfe'
+
+    const extBridge = new ChromeExtensionBridge({
+      expectedExtVersion: '0.4.1',
+      onConnected: () => {},
+      onDisconnected: () => {},
+      onTabsChanged: () => {},
+      onFocusTab: () => {},
+      onCdpEvent: () => {},
+      onTabDetached: () => {}
+    })
+    const mcp = new LocalMcpBridge({
+      listTools: () => [],
+      callTool: async () => ({ ok: true }),
+      getStatus: () => ({ ok: true }),
+      onExtensionSocket: (ws) => extBridge.attachSocket(ws),
+      onLog: () => {}
+    })
+
+    await mcp.start(testPort)
+    const child = spawn(process.execPath, [hostScriptPath, `chrome-extension://${extId}/`], {
+      stdio: ['pipe', 'pipe', 'pipe']
+    })
+
+    const sendNative = (obj: unknown) => {
+      const body = Buffer.from(JSON.stringify(obj), 'utf8')
+      const hdr = Buffer.allocUnsafe(4)
+      hdr.writeUInt32LE(body.length, 0)
+      child.stdin.write(Buffer.concat([hdr, body]))
+    }
+
+    const received: Array<Record<string, unknown>> = []
+    const waiters: Array<{ pred: (m: Record<string, unknown>) => boolean; resolve: (m: Record<string, unknown>) => void }> = []
+    let outBuf = Buffer.alloc(0)
+    child.stdout.on('data', (chunk: Buffer) => {
+      outBuf = outBuf.length === 0 ? chunk : Buffer.concat([outBuf, chunk])
+      while (outBuf.length >= 4) {
+        const len = outBuf.readUInt32LE(0)
+        if (outBuf.length < 4 + len) break
+        const msg = JSON.parse(outBuf.subarray(4, 4 + len).toString('utf8')) as Record<string, unknown>
+        outBuf = outBuf.subarray(4 + len)
+        received.push(msg)
+        for (let i = waiters.length - 1; i >= 0; i--) {
+          if (waiters[i].pred(msg)) {
+            const w = waiters.splice(i, 1)[0]
+            w.resolve(msg)
+          }
+        }
+      }
+    })
+
+    const waitForMsg = (pred: (m: Record<string, unknown>) => boolean, timeoutMs = 4000) => {
+      const existing = received.find(pred)
+      if (existing) return Promise.resolve(existing)
+      return new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for native host message')), timeoutMs)
+        waiters.push({
+          pred,
+          resolve: (m) => {
+            clearTimeout(timer)
+            resolve(m)
+          }
+        })
+      })
+    }
+
+    try {
+      sendNative({ type: 'host_config', port: testPort, extId })
+      await waitForMsg((m) => m.type === 'host_ws_open' && m.port === testPort)
+
+      sendNative({
+        type: 'hello',
+        transport: 'native',
+        clientId: 'cid_native_test',
+        extVersion: '0.4.1',
+        capabilities: { scripting: true, multiProfile: true, multiTab: true, nativeHost: true, syncTabUi: true },
+        tabs: [{ id: '901', title: 'Locked Tab', url: 'https://example.com', type: 'page', windowId: 1 }]
+      })
+
+      const client = await extBridge.waitForClient((c) => c.clientId === 'cid_native_test', 3000)
+      assert.ok(client)
+      assert.equal(client!.transport, 'native')
+      assert.equal(client!.supportsNativeHost, true)
+
+      // Bidirectional RPC through Native Messaging Host
+      const listPromise = extBridge.listTabs()
+      const rpcReq = await waitForMsg((m) => m.action === 'listTabs')
+      sendNative({
+        type: 'reply',
+        reqId: rpcReq.reqId,
+        ok: true,
+        result: { tabs: [{ id: '901', title: 'Locked Tab', url: 'https://example.com', type: 'page' }] }
+      })
+      const tabsRes = await listPromise
+      assert.equal(tabsRes.length, 1)
+      assert.equal(tabsRes[0].id, '901')
+
+      // Simulate Orca restart while screen is locked: server stops & restarts -> native host auto-reconnects!
+      received.length = 0
+      extBridge.close()
+      await mcp.stop()
+      await waitForMsg((m) => m.type === 'host_ws_closed')
+      await mcp.start(testPort)
+      await waitForMsg((m) => m.type === 'host_ws_open')
+
+      // Clean EOF shutdown -> zero orphan processes
+      const exited = new Promise<number | null>((resolve) => child.once('exit', (code) => resolve(code)))
+      child.stdin.end()
+      const exitCode = await exited
+      assert.equal(exitCode, 0)
+    } finally {
+      try {
+        child.kill()
+      } catch {
+        // ignore
+      }
+      extBridge.close()
+      await mcp.stop()
     }
   })
 })

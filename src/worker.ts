@@ -15,6 +15,7 @@ import {
 } from './cdp-client'
 import {
   detectFrontmostChromeWindow,
+  detectMacScreenLocked,
   formatProfileLabel,
   isAutoProfileQuery,
   matchChromeProfile,
@@ -26,6 +27,7 @@ import {
 import { ChromeExtensionBridge, type ExtensionClientInfo } from './extension-bridge'
 import { LocalMcpBridge, type McpRichContentResult } from './mcp-server'
 import { MCP_TOOLS } from './mcp-tools'
+import { ensureNativeMessagingHostInstalled, type NativeHostInstallResult } from './native-host'
 import { encodeBinaryPipFrame, MacOsPipManager } from './pip-window'
 
 export { MCP_TOOLS }
@@ -235,7 +237,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let chromeProfileDir = typeof settings.chromeProfileDir === 'string' ? settings.chromeProfileDir : ''
 
   const extensionPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../chrome-extension')
-  let expectedExtVersion = '0.3.3'
+  const nativeHostScriptPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../native/native-host/bridge-host.mjs'
+  )
+  let expectedExtVersion = '0.4.1'
   try {
     const manifestJson = JSON.parse(fs.readFileSync(path.join(extensionPath, 'manifest.json'), 'utf8')) as {
       version?: string
@@ -247,6 +253,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     // fallback to default expectedExtVersion
   }
   const isTestEnv = Boolean(process.env.NODE_TEST_CONTEXT || process.env.ORCA_PLUGIN_TEST)
+  const nativeHostStatus: NativeHostInstallResult = isTestEnv
+    ? { installed: false, hostName: 'com.orca.chrome_live_stage', launcherPath: null, manifestPaths: [], allowedOrigins: [] }
+    : ensureNativeMessagingHostInstalled({
+        extensionPath,
+        hostScriptPath: nativeHostScriptPath
+      })
+  if (!isTestEnv && nativeHostStatus.installed) {
+    orca.log(
+      `Native Messaging host ready (${nativeHostStatus.hostName} -> ${nativeHostStatus.allowedOrigins.join(', ')})`
+    )
+  } else if (!isTestEnv && nativeHostStatus.error) {
+    orca.log(`Native Messaging host setup warning: ${nativeHostStatus.error}`)
+  }
 
   // Orca sidebar panel contribution was removed (pure floating PiP UX): avoid wasting CPU/IPC
   // posting 210KB frames/state to a nonexistent panel outside test runs.
@@ -375,6 +394,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     cdpSource: null,
     extensionConnected: false,
     extensionNeedsRefresh: false,
+    extensionTransport: null,
+    nativeHostInstalled: nativeHostStatus.installed,
+    screenLocked: false,
     expectedExtVersion,
     extensionPath,
     browserVersion: null,
@@ -1182,12 +1204,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const active = extBridge.getActiveClient()
     if (state.cdpSource === 'extension' && active) {
       state.extensionNeedsRefresh = active.needsRefresh || state.connectedProfiles.some((p) => p.needsRefresh)
+      state.extensionTransport = active.transport
       state.activeProfileDir = active.profileDir
       state.activeProfileName = active.profileName || active.customLabel || active.profileDir || active.email || null
       state.activeProfileEmail = active.email || null
       state.browserVersion = formatExtensionBrowserVersion(active)
     } else if (state.cdpSource !== 'extension') {
       state.extensionNeedsRefresh = false
+      state.extensionTransport = null
       state.activeProfileDir = null
       state.activeProfileName = null
       state.activeProfileEmail = null
@@ -1435,11 +1459,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
-    const wantStream = makeActive && (hasActivePipViewer() || pipManager.isOpeningOrOpen)
+    state.screenLocked = await detectMacScreenLocked()
+    const wantStream = !state.screenLocked && makeActive && (hasActivePipViewer() || pipManager.isOpeningOrOpen)
     await cdp.attachToTab(target, state.streamPreset, {
       startStream: wantStream,
       makeActive,
-      activateInChrome: options?.activateInChrome === true
+      activateInChrome: !state.screenLocked && options?.activateInChrome === true
     })
     if (makeActive) {
       state.streaming = cdp.isStreaming
@@ -1492,10 +1517,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     initialUrl?: string
   ): Promise<ExtensionClientInfo | null> {
     const existingConnIds = new Set(extBridge.listClients().map((c) => c.connId))
-    openRealChromeProfile({
-      profileDirectory: targetProfile.directory,
-      initialUrl
-    })
+    const locked = await detectMacScreenLocked()
+    state.screenLocked = locked
+    // When macOS screen is locked, NEVER spawn GUI Chrome windows (blocked by WindowServer / loginwindow).
+    // Instead wait briefly in case the Native Messaging daemon host is mid-reconnect.
+    if (!locked) {
+      openRealChromeProfile({
+        profileDirectory: targetProfile.directory,
+        initialUrl
+      })
+    }
 
     const arrived = await extBridge.waitForClient((c) => {
       if (c.profileDir && c.profileDir.toLowerCase() === targetProfile.directory.toLowerCase()) return true
@@ -1504,7 +1535,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       // Legacy v0.3.1 fallback: newly connected client without identity metadata right after launching that profile
       if (!existingConnIds.has(c.connId) && !c.supportsMultiProfile && !c.email && !c.gaiaId) return true
       return false
-    }, 8500)
+    }, locked ? 2500 : 8500)
 
     if (arrived && !arrived.profileDir) {
       return (
@@ -1982,6 +2013,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!userTriggered && state.operatedTabIds.length === 0) {
         return { ...state, operatedTabIds: [...state.operatedTabIds] }
       }
+      // Headless remote mode under macOS screen lock: never spawn GUI PiP / WindowServer panel!
+      const locked = await detectMacScreenLocked()
+      state.screenLocked = locked
+      if (locked && !userTriggered) {
+        return { ...state, operatedTabIds: [...state.operatedTabIds] }
+      }
       if (!mcpBridge.listening) {
         await mcpBridge.start(mcpPort)
         state.mcpListening = true
@@ -2009,12 +2046,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { ...state, operatedTabIds: [...state.operatedTabIds] }
   }
 
-  async function focusChromeTab(tabId?: string): Promise<{ ok: boolean; tabId: string | null; url: string | null }> {
+  async function focusChromeTab(tabId?: string): Promise<{ ok: boolean; tabId: string | null; url: string | null; screenLocked?: boolean }> {
     const targetId = tabId || state.activeTabId
+    const locked = await detectMacScreenLocked()
+    state.screenLocked = locked
     if (!targetId) {
       if (state.connected) {
-        await bringChromeWindowToFront(state.cdpSource === 'extension' ? null : state.cdpPort)
-        return { ok: true, tabId: null, url: state.activeUrl || null }
+        if (!locked) {
+          await bringChromeWindowToFront(state.cdpSource === 'extension' ? null : state.cdpPort)
+        }
+        return { ok: true, tabId: null, url: state.activeUrl || null, ...(locked ? { screenLocked: true } : {}) }
       }
       throw new Error('当前未连接任何 Chrome 标签页')
     }
@@ -2025,18 +2066,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     if (state.cdpSource === 'extension' && extBridge.connected) {
       await extBridge.focusTab(targetId).catch(() => {})
-      await bringChromeWindowToFront(null)
+      if (!locked) await bringChromeWindowToFront(null)
     } else {
       await cdp.sendForTab(targetId, 'Page.bringToFront').catch(() => {})
       if (state.cdpPort) {
         await fetch(`http://127.0.0.1:${state.cdpPort}/json/activate/${encodeURIComponent(targetId)}`).catch(() => {})
       }
-      await bringChromeWindowToFront(state.cdpPort)
+      if (!locked) await bringChromeWindowToFront(state.cdpPort)
     }
 
     const active = tabs.find((t) => t.id === targetId)
     recordAction('user', '跳转到 Chrome 标签页', active?.title || state.activeTitle || state.activeUrl || targetId)
-    return { ok: true, tabId: targetId, url: active?.url || state.activeUrl || null }
+    return { ok: true, tabId: targetId, url: active?.url || state.activeUrl || null, ...(locked ? { screenLocked: true } : {}) }
   }
 
   async function handleMcpTool(name: string, args: Record<string, unknown>): Promise<unknown> {
@@ -2065,6 +2106,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     switch (name) {
       case 'chrome_status': {
         syncDerivedTaskState()
+        state.screenLocked = await detectMacScreenLocked()
         const localSnap = await readLocalChromeProfilesAsync({ extensionPath })
         return {
           state: {
@@ -2074,6 +2116,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             activeTasks: state.activeTasks.map((t) => ({ ...t, tabIds: [...t.tabIds] })),
             connectedProfiles: [...state.connectedProfiles]
           },
+          screenLocked: state.screenLocked,
+          nativeHost: nativeHostStatus,
+          extensionTransport: state.extensionTransport,
           parallelSupported: state.cdpSource !== 'extension' || extBridge.supportsMultiTab,
           attachedTabIds: cdp.attachedTabIds,
           activeTasks: state.activeTasks.map((t) => ({ ...t, tabIds: [...t.tabIds] })),
