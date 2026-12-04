@@ -8,6 +8,34 @@
 import http from 'node:http'
 
 const DEFAULT_MCP_PORT = 19222
+const SERVER_INSTRUCTIONS =
+  "Chrome Live Stage (chrome-live-stage / chrome_live_stage / mcp__chrome_live_stage) controls the user's real logged-in Google Chrome browser in Orca with a live macOS floating PiP stage and parallel multi-tab task groups. " +
+  'Use chrome_status, chrome_list_profiles, chrome_connect, chrome_list_tabs, chrome_new_tab, chrome_navigate, chrome_snapshot, chrome_screenshot, chrome_click, chrome_type, chrome_press_key, chrome_scroll, chrome_wait, chrome_eval, chrome_close_tab, chrome_switch_tab, chrome_focus_tab, chrome_diagnostics, chrome_request_human, and always call chrome_finish_session when done.'
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function forwardToolsListWithRetry(payload) {
+  const maxAttempts = 15
+  let lastErr = null
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await forwardToHttpMcp(payload)
+    } catch (err) {
+      lastErr = err
+      const code = err && typeof err === 'object' ? err.code : ''
+      const retryable =
+        code === 'ECONNREFUSED' ||
+        code === 'ECONNRESET' ||
+        code === 'EPIPE' ||
+        /ECONNREFUSED|socket hang up/i.test(err instanceof Error ? err.message : String(err))
+      if (!retryable || attempt === maxAttempts) break
+      await delay(300)
+    }
+  }
+  throw lastErr || new Error('Failed to fetch tools/list from Chrome Live Stage')
+}
 const mcpPort = (() => {
   const fromArg = process.argv.find((a) => a.startsWith('--port='))?.slice('--port='.length)
   const raw = Number(fromArg || process.env.CHROME_LIVE_STAGE_MCP_PORT || DEFAULT_MCP_PORT)
@@ -98,14 +126,18 @@ async function handleMessage(msg) {
         msg.params && typeof msg.params.protocolVersion === 'string' && msg.params.protocolVersion.trim()
           ? msg.params.protocolVersion.trim()
           : '2025-03-26'
+      const initResult = {
+        protocolVersion: requestedVersion,
+        capabilities: { tools: {} },
+        serverInfo: { name: 'chrome-live-stage', version: '0.4.3' }
+      }
+      if (enabled) {
+        initResult.instructions = SERVER_INSTRUCTIONS
+      }
       writeRpcMessage({
         jsonrpc: '2.0',
         id,
-        result: {
-          protocolVersion: requestedVersion,
-          capabilities: { tools: {} },
-          serverInfo: { name: 'chrome-live-stage', version: '0.4.2' }
-        }
+        result: initResult
       })
       return
     }
@@ -117,6 +149,11 @@ async function handleMessage(msg) {
 
     if (method === 'resources/list') {
       writeRpcMessage({ jsonrpc: '2.0', id, result: { resources: [] } })
+      return
+    }
+
+    if (method === 'resources/templates/list') {
+      writeRpcMessage({ jsonrpc: '2.0', id, result: { resourceTemplates: [] } })
       return
     }
 
@@ -155,7 +192,7 @@ async function handleMessage(msg) {
     }
 
     // Enabled inside Orca: transparently forward to local HTTP MCP bridge (supports concurrent tool calls!)
-    const resp = await forwardToHttpMcp(msg)
+    const resp = method === 'tools/list' ? await forwardToolsListWithRetry(msg) : await forwardToHttpMcp(msg)
     writeRpcMessage(resp)
   } catch (err) {
     const errText = err instanceof Error ? err.message : String(err)

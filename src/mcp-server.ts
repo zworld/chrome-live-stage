@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import http from 'node:http'
 import type net from 'node:net'
+import { MCP_SERVER_INSTRUCTIONS } from './mcp-tools'
 import { renderPipHtml } from './pip-window'
 import { acceptWebSocketUpgrade, type SimpleWsClient } from './ws-server'
 
@@ -156,7 +157,7 @@ export class LocalMcpBridge {
       if (req.method === 'GET' && reqUrl.pathname === '/mcp') {
         return sendJson(res, 200, {
           name: 'chrome-live-stage',
-          version: '0.3.0',
+          version: '0.4.3',
           protocol: 'mcp-streamable-http',
           status: 'ready'
         })
@@ -261,19 +262,36 @@ export class LocalMcpBridge {
     const id = req.id ?? null
     try {
       if (req.method === 'initialize') {
+        const requestedVersion =
+          req.params && typeof req.params.protocolVersion === 'string' && req.params.protocolVersion.trim()
+            ? req.params.protocolVersion.trim()
+            : '2025-03-26'
         return {
           jsonrpc: '2.0',
           id,
           result: {
-            protocolVersion: '2025-03-26',
+            protocolVersion: requestedVersion,
             capabilities: { tools: {} },
-            serverInfo: { name: 'chrome-live-stage', version: '0.3.0' }
+            serverInfo: { name: 'chrome-live-stage', version: '0.4.3' },
+            instructions: MCP_SERVER_INSTRUCTIONS
           }
         }
       }
 
       if (req.method === 'ping') {
         return { jsonrpc: '2.0', id, result: {} }
+      }
+
+      if (req.method === 'resources/list') {
+        return { jsonrpc: '2.0', id, result: { resources: [] } }
+      }
+
+      if (req.method === 'resources/templates/list') {
+        return { jsonrpc: '2.0', id, result: { resourceTemplates: [] } }
+      }
+
+      if (req.method === 'prompts/list') {
+        return { jsonrpc: '2.0', id, result: { prompts: [] } }
       }
 
       if (req.method === 'tools/list') {

@@ -1287,35 +1287,90 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
           }) + '\n'
         )
         child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n')
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'resources/templates/list', params: {} }) + '\n')
         child.stdin.write(
           JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'chrome_status', arguments: {} } }) + '\n'
         )
-        setTimeout(() => child.stdin.end(), 250)
+        setTimeout(() => child.stdin.end(), 300)
       })
 
     try {
-      // 1. Codex Desktop App env (BROWSER_USE_ACCESS_PIPE_PATH, no ORCA_*) -> 0 tools, call blocked
+      // 1. Codex Desktop App env (BROWSER_USE_ACCESS_PIPE_PATH, no ORCA_*) -> 0 tools, no instructions, call blocked
       const desktop = await runGate({
         PATH: process.env.PATH || '/usr/bin:/bin',
         BROWSER_USE_ACCESS_PIPE_PATH: '/tmp/codex-app-tools/mock.sock'
       })
       assert.equal(desktop.code, 0)
+      const desktopInit = desktop.messages.find((m) => m.id === 1)?.result as { instructions?: string }
+      assert.equal(desktopInit.instructions, undefined)
       const desktopList = desktop.messages.find((m) => m.id === 2)?.result as { tools: unknown[] }
       assert.equal(desktopList.tools.length, 0)
+      const desktopTemplates = desktop.messages.find((m) => m.id === 4)?.result as { resourceTemplates: unknown[] }
+      assert.deepEqual(desktopTemplates.resourceTemplates, [])
       const desktopCall = desktop.messages.find((m) => m.id === 3)?.result as { isError?: boolean }
       assert.equal(desktopCall.isError, true)
 
-      // 2. Orca Codex env (ORCA_AGENT_SESSION_ID) -> all 23 tools & live call proxied
+      // 2. Orca Codex env (ORCA_AGENT_SESSION_ID) -> instructions + all 23 tools & live call proxied
       const orca = await runGate({
         PATH: process.env.PATH || '/usr/bin:/bin',
         ORCA_AGENT_SESSION_ID: 'orca-test-session',
-        ORCA_APP_VERSION: '1.4.287'
+        ORCA_APP_VERSION: '1.4.288'
       })
       assert.equal(orca.code, 0)
-      const orcaList = orca.messages.find((m) => m.id === 2)?.result as { tools: unknown[] }
+      const orcaInit = orca.messages.find((m) => m.id === 1)?.result as { instructions?: string }
+      assert.ok(orcaInit.instructions && orcaInit.instructions.includes('chrome_live_stage'))
+      assert.ok(orcaInit.instructions && orcaInit.instructions.includes('mcp__chrome_live_stage'))
+      const orcaList = orca.messages.find((m) => m.id === 2)?.result as { tools: Array<{ name: string; description: string }> }
       assert.equal(orcaList.tools.length, 23)
+      for (const tool of orcaList.tools) {
+        assert.ok(tool.description.includes('chrome_live_stage'), `${tool.name} should be searchable via chrome_live_stage`)
+        assert.ok(tool.description.includes('mcp__chrome_live_stage'), `${tool.name} should be searchable via mcp__chrome_live_stage`)
+      }
+      const navDesc = orcaList.tools.find((t) => t.name === 'chrome_navigate')?.description.toLowerCase() || ''
+      assert.ok(navDesc.includes('open') && navDesc.includes('browser') && navDesc.includes('navigate'))
+      const listTabsDesc = orcaList.tools.find((t) => t.name === 'chrome_list_tabs')?.description.toLowerCase() || ''
+      assert.ok(listTabsDesc.includes('list') && listTabsDesc.includes('tabs') && listTabsDesc.includes('browser'))
       const orcaCall = orca.messages.find((m) => m.id === 3)?.result as { content: Array<{ text: string }> }
       assert.ok(orcaCall.content[0].text.includes('chrome_status'))
+
+      // 3. Startup race resilience: bridge starts 400ms AFTER tools/list arrives -> retry succeeds with 23 tools
+      await mcp.stop()
+      const delayedStart = setTimeout(() => {
+        void mcp.start(testPort)
+      }, 400)
+      try {
+        const delayedResult = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
+          const child = spawn(process.execPath, [gatePath, `--port=${testPort}`], {
+            env: {
+              PATH: process.env.PATH || '/usr/bin:/bin',
+              ORCA_AGENT_SESSION_ID: 'orca-race-session'
+            },
+            stdio: ['pipe', 'pipe', 'pipe']
+          })
+          let out = ''
+          child.stdout.on('data', (d: Buffer) => {
+            out += d.toString('utf8')
+            if (out.includes('"chrome_status"')) {
+              child.stdin.end()
+            }
+          })
+          child.on('error', reject)
+          child.on('exit', () => {
+            resolve(
+              out
+                .split('\n')
+                .map((l) => l.trim())
+                .filter(Boolean)
+                .map((l) => JSON.parse(l) as Record<string, unknown>)
+            )
+          })
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) + '\n')
+        })
+        const retriedList = delayedResult.find((m) => m.id === 1)?.result as { tools: unknown[] }
+        assert.equal(retriedList.tools.length, 23)
+      } finally {
+        clearTimeout(delayedStart)
+      }
     } finally {
       await mcp.stop()
     }
