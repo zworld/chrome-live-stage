@@ -1244,4 +1244,80 @@ describe('chrome-live-stage v0.3 worker, MCP, Extension & PiP', () => {
       await mcp.stop()
     }
   })
+
+  test('stdio-gate.mjs hides tools outside Orca (Codex Desktop) and proxies all 23 tools inside Orca', async () => {
+    const testPort = 29471
+    const gatePath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../native/mcp-gate/stdio-gate.mjs'
+    )
+    const mcp = new LocalMcpBridge({
+      listTools: () => worker.MCP_TOOLS,
+      callTool: async (name) => ({ ok: true, echoedTool: name }),
+      getStatus: () => ({ ok: true }),
+      onLog: () => {}
+    })
+    await mcp.start(testPort)
+
+    const runGate = (env: Record<string, string>) =>
+      new Promise<{ code: number | null; messages: Array<Record<string, unknown>> }>((resolve, reject) => {
+        const child = spawn(process.execPath, [gatePath, `--port=${testPort}`], {
+          env,
+          stdio: ['pipe', 'pipe', 'pipe']
+        })
+        let out = ''
+        child.stdout.on('data', (d: Buffer) => {
+          out += d.toString('utf8')
+        })
+        child.on('error', reject)
+        child.on('exit', (code) => {
+          const messages = out
+            .split('\n')
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .map((l) => JSON.parse(l) as Record<string, unknown>)
+          resolve({ code, messages })
+        })
+        child.stdin.write(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1' } }
+          }) + '\n'
+        )
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n')
+        child.stdin.write(
+          JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'chrome_status', arguments: {} } }) + '\n'
+        )
+        setTimeout(() => child.stdin.end(), 250)
+      })
+
+    try {
+      // 1. Codex Desktop App env (BROWSER_USE_ACCESS_PIPE_PATH, no ORCA_*) -> 0 tools, call blocked
+      const desktop = await runGate({
+        PATH: process.env.PATH || '/usr/bin:/bin',
+        BROWSER_USE_ACCESS_PIPE_PATH: '/tmp/codex-app-tools/mock.sock'
+      })
+      assert.equal(desktop.code, 0)
+      const desktopList = desktop.messages.find((m) => m.id === 2)?.result as { tools: unknown[] }
+      assert.equal(desktopList.tools.length, 0)
+      const desktopCall = desktop.messages.find((m) => m.id === 3)?.result as { isError?: boolean }
+      assert.equal(desktopCall.isError, true)
+
+      // 2. Orca Codex env (ORCA_AGENT_SESSION_ID) -> all 23 tools & live call proxied
+      const orca = await runGate({
+        PATH: process.env.PATH || '/usr/bin:/bin',
+        ORCA_AGENT_SESSION_ID: 'orca-test-session',
+        ORCA_APP_VERSION: '1.4.287'
+      })
+      assert.equal(orca.code, 0)
+      const orcaList = orca.messages.find((m) => m.id === 2)?.result as { tools: unknown[] }
+      assert.equal(orcaList.tools.length, 23)
+      const orcaCall = orca.messages.find((m) => m.id === 3)?.result as { content: Array<{ text: string }> }
+      assert.ok(orcaCall.content[0].text.includes('chrome_status'))
+    } finally {
+      await mcp.stop()
+    }
+  })
 })
